@@ -49,13 +49,20 @@ STATISTIC(NumToMaskNoScratch, "Stores that need a scratch: no free register");
 STATISTIC(NumToMaskFlagsLiveNoScratch,
           "Stores that need a scratch: EFLAGS live and no free register");
 
+STATISTIC(NumUnmaskable, "Stores that write memory but can't be masked");
+STATISTIC(NumMaskedInPlace, "Stores masked in place (btrq on the address reg)");
+STATISTIC(NumDeferred,
+          "Stores that need a mask, not masked yet (scratch or EFLAGS)");
+STATISTIC(NumRspMasked, "RSP writes masked");
+STATISTIC(NumRspDeferred,
+          "RSP writes that need a mask, not masked yet (EFLAGS live)");
+
 STATISTIC(NumRspBounded,
-          "RSP writes: bounded (add/sub/and imm, lea imm(%rsp))");
+          "RSP writes: bounded (push/pop, add/sub/and imm, lea imm(%rsp))");
 STATISTIC(NumRspLeave, "RSP writes: leave");
 STATISTIC(NumRspUnbounded, "RSP writes: unbounded (mov/lea/sub reg/pop)");
 STATISTIC(NumRspUnboundedFlagsLive,
           "RSP writes: leave/unbounded with EFLAGS live afterwards");
-STATISTIC(NumUnmaskable, "Stores that write memory but can't be masked");
 
 char X86ShadowStackMaskPass::ID = 0;
 
@@ -268,19 +275,6 @@ bool isNonStoreModRM(unsigned Opc) {
   }
 }
 
-bool isUnmaskable(StoreKind K) {
-  switch (K) {
-  case StoreKind::ModRM_GsRelative:
-  case StoreKind::ModRM_VSIB_Scatter:
-  case StoreKind::InlineAsm:
-  case StoreKind::Pseudo:
-  case StoreKind::Unknown:
-    return true;
-  default:
-    return false;
-  }
-}
-
 struct Classifier {
   const TargetRegisterInfo *TRI;
   const TargetRegisterClass *GR32;
@@ -312,6 +306,10 @@ StoreKind Classifier::classify(const MachineInstr &MI) const {
   }
 
   if (isRegDest(Opc)) {
+    // $dst è l'operando 0; con un registro a 32 bit l'indirizzo è a 32 bit
+    if (GR32->contains(MI.getOperand(0).getReg())) {
+      return StoreKind::ModRM_Addr32;
+    }
     return StoreKind::RegDest;
   }
 
@@ -457,17 +455,22 @@ bool needsMask(StoreKind K) {
   }
 }
 
-bool needsScratch(StoreKind K) {
+// Store reali (o potenziali) che la fase 2 non sa mascherare: sono buchi
+// nella protezione, non store sicure
+bool isUnmaskable(StoreKind K) {
   switch (K) {
-  case StoreKind::ModRM_Indexed:
-  case StoreKind::ModRM_FsReg:
+  case StoreKind::ModRM_GsRelative:
+  case StoreKind::ModRM_VSIB_Scatter:
+  case StoreKind::InlineAsm:
+  case StoreKind::Pseudo:
+  case StoreKind::Unknown:
     return true;
   default:
     return false;
   }
 }
 
-// [reg + disp]: la maschera si applica in-place sul registro base
+// [reg + imm]: la maschera si applica in-place sul registro base
 bool canMaskInPlace(const MachineInstr &MI) {
   auto MemOpIdx = X86II::getMemoryOperandNo(MI.getDesc().TSFlags);
   if (MemOpIdx < 0)
@@ -476,6 +479,39 @@ bool canMaskInPlace(const MachineInstr &MI) {
   const auto &Disp = MI.getOperand(MemOpIdx + X86::AddrDisp);
   return Disp.isImm(); // Shadow stack non può stare negli ultimi 2GB degli
                        // indirizzi lato kernel
+}
+
+// Registro che contiene già tutto l'indirizzo di destinazione e che si può
+// mascherare in place, oppure un registro nullo se serve uno scratch
+Register inPlaceReg(const MachineInstr &MI, StoreKind K) {
+  switch (K) {
+  case StoreKind::ModRM_BaseDisp:
+  case StoreKind::ModRM_RbpFrame: {
+    if (!canMaskInPlace(MI)) {
+      return Register();
+    }
+    auto MemOpIdx = X86II::getMemoryOperandNo(MI.getDesc().TSFlags) +
+                    X86II::getOperandBias(MI.getDesc());
+    return MI.getOperand(MemOpIdx + X86::AddrBaseReg).getReg();
+  }
+  case StoreKind::Implicit_String:
+  case StoreKind::Implicit_MaskMov:
+    return X86::RDI;
+  case StoreKind::RegDest:
+    return MI.getOperand(0).getReg();
+  default:
+    return Register();
+  }
+}
+
+// btrq $63, Reg (EFLAGS dev'essere morto nel punto di inserimento)
+void emitMask(MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
+              const DebugLoc &DL, Register Reg, const TargetInstrInfo *TII,
+              const TargetRegisterInfo *TRI) {
+  BuildMI(MBB, I, DL, TII->get(X86::BTR64ri8), Reg)
+      .addReg(Reg)
+      .addImm(63)
+      ->addRegisterDead(X86::EFLAGS, TRI);
 }
 
 bool hasFreeScratch(const MachineInstr &MI, const LiveRegUnits &LiveBefore,
@@ -555,10 +591,10 @@ void updateStat(StoreKind K) {
 } // namespace
 
 bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
-  LLVM_DEBUG(dbgs() << "=== [MaskObserver] Function: " << MF.getName()
-                    << " ===\n");
+  LLVM_DEBUG(dbgs() << "=== [Mask] Function: " << MF.getName() << " ===\n");
 
   const auto &ST = MF.getSubtarget();
+  const auto *TII = ST.getInstrInfo();
   const auto *TRI = ST.getRegisterInfo();
   const auto &MRI = MF.getRegInfo();
   if (!MRI.tracksLiveness()) {
@@ -569,15 +605,20 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
   Classifier C{TRI, TRI->getRegClass(X86::GR32RegClassID),
                ST.getFrameLowering()->hasFP(MF)};
 
+  // Fase 1: analisi. Si raccolgono i punti da mascherare senza modificare
+  // il blocco, altrimenti la scansione all'indietro rivedrebbe le maschere
+  SmallVector<std::pair<MachineInstr *, Register>, 32> StoreSites;
+  SmallVector<MachineInstr *, 8> RspSites;
   LiveRegUnits Units(*TRI);
-  for (const MachineBasicBlock &MBB : MF) {
+  for (auto &MBB : MF) {
     Units.clear();
     Units.addLiveOuts(MBB);
-    for (const MachineInstr &MI : llvm::reverse(MBB)) {
+    for (auto &MI : llvm::reverse(MBB)) {
       if (MI.isDebugInstr()) {
         continue;
       }
 
+      // Units: registri vivi *dopo* MI (la maschera di RSP va dopo MI)
       auto K = C.classifyRspWrite(MI);
       switch (K) {
       case RspWriteKind::None:
@@ -593,8 +634,12 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
           ++NumRspUnbounded;
         }
         auto FlagsLive = !Units.available(X86::EFLAGS);
-        if (FlagsLive)
+        if (FlagsLive) {
           ++NumRspUnboundedFlagsLive;
+          ++NumRspDeferred;
+        } else {
+          RspSites.push_back(&MI);
+        }
         LLVM_DEBUG(dbgs() << "  [RSP write" << (FlagsLive ? ", flags" : "")
                           << "] ";
                    MI.print(dbgs()));
@@ -602,6 +647,7 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
       }
       }
 
+      // Units: registri vivi *prima* di MI (la maschera delle store va prima)
       Units.stepBackward(MI);
 
       if (!MI.mayStore() || MI.isMetaInstruction()) {
@@ -616,13 +662,12 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
 
       auto FlagsLive = false;
       auto NoScratch = false;
+      auto Masked = false;
       if (needsMask(Kind)) {
         ++NumToMask;
         FlagsLive = !Units.available(X86::EFLAGS);
-        auto InPlaceCandidate = Kind == StoreKind::ModRM_BaseDisp ||
-                                Kind == StoreKind::ModRM_RbpFrame;
-        auto Scratch =
-            needsScratch(Kind) || (InPlaceCandidate && !canMaskInPlace(MI));
+        auto Reg = inPlaceReg(MI, Kind);
+        auto Scratch = !Reg.isValid();
         NoScratch = Scratch && !hasFreeScratch(MI, Units, MRI, TRI);
         if (FlagsLive) {
           ++NumToMaskFlagsLive;
@@ -633,14 +678,37 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
         if (FlagsLive && NoScratch) {
           ++NumToMaskFlagsLiveNoScratch;
         }
+
+        // Per ora solo il caso più semplice: maschera in place con EFLAGS
+        // morti. Scratch e salvataggio dei flag arriveranno dopo
+        if (!Scratch && !FlagsLive) {
+          StoreSites.push_back({&MI, Reg});
+          Masked = true;
+        } else {
+          ++NumDeferred;
+        }
       }
 
       LLVM_DEBUG(dbgs() << "  [" << storeKindToStr(Kind)
                         << (FlagsLive ? ", flags" : "")
-                        << (NoScratch ? ", no-scratch" : "") << "] ";
+                        << (NoScratch ? ", no-scratch" : "")
+                        << (Masked ? ", masked" : "") << "] ";
                  MI.print(dbgs()));
     }
   }
 
-  return false;
+  // Fase 2: emissione
+  for (auto [MI, Reg] : StoreSites) {
+    emitMask(*MI->getParent(), MI->getIterator(), MI->getDebugLoc(), Reg, TII,
+             TRI);
+    ++NumMaskedInPlace;
+  }
+
+  for (auto *MI : RspSites) {
+    emitMask(*MI->getParent(), std::next(MI->getIterator()), MI->getDebugLoc(),
+             X86::RSP, TII, TRI);
+    ++NumRspMasked;
+  }
+
+  return !StoreSites.empty() || !RspSites.empty();
 }
