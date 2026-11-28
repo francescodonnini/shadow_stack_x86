@@ -12,6 +12,7 @@ using namespace llvm;
 enum class ViolationStrategy { BlindWrite, Trap };
 
 namespace llvm {
+FunctionPass *createX86ShadowAuditPass();
 FunctionPass *createX86ShadowStackPass();
 FunctionPass *createX86ShadowStackMaskPass();
 } // namespace llvm
@@ -29,7 +30,7 @@ public:
 
   bool runOnMachineFunction(MachineFunction &MF) override;
 
-  StringRef getPassName() const override { return X86_SHADOW_STACK_PASS_NAME; }
+  StringRef getPassName() const override { return "x86-shadow-stack-func"; }
 
 private:
   MachineBasicBlock *TrapBB = nullptr;
@@ -54,9 +55,23 @@ public:
 
   bool runOnMachineFunction(MachineFunction &MF) override;
 
-  StringRef getPassName() const override {
-    return "x86-shadow-stack-mask-pass";
+  StringRef getPassName() const override { return "x86-shadow-stack-mask"; }
+
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.setPreservesCFG();
+    MachineFunctionPass::getAnalysisUsage(AU);
   }
+};
+
+class X86ShadowAuditPass : public MachineFunctionPass {
+public:
+  static char ID;
+
+  X86ShadowAuditPass() : MachineFunctionPass(ID) {}
+
+  bool runOnMachineFunction(MachineFunction &MF) override;
+
+  StringRef getPassName() const override { return "x86-shadow-stack-audit"; }
 
   void getAnalysisUsage(AnalysisUsage &AU) const override {
     AU.setPreservesCFG();
