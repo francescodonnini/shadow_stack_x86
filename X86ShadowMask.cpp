@@ -640,7 +640,12 @@ void emitMaskPreservingFlags(MachineBasicBlock &MBB,
     emitRspAdjust(MBB, I, DL, -128, TII);
   }
 
-  BuildMI(MBB, I, DL, TII->get(X86::PUSHF64));
+  auto PushF = BuildMI(MBB, I, DL, TII->get(X86::PUSHF64));
+  for (auto &MO : PushF->implicit_operands()) {
+    if (MO.isReg() && MO.getReg() == X86::DF && MO.isUse()) {
+      MO.setIsUndef(true);
+    }
+  }
   emitMask(MBB, I, DL, Reg, TII, TRI);
   BuildMI(MBB, I, DL, TII->get(X86::POPF64));
   if (UsesRedZone) {
