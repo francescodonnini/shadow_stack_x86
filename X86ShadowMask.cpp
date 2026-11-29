@@ -15,32 +15,11 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
+#include <optional>
 
 #define DEBUG_TYPE "x86-shadow-stack-mask"
 
 STATISTIC(NumTotalMayStore, "Total mayStore instructions seen");
-STATISTIC(NumModRMRipRel, "ModR/M stores: RIP-relative");
-STATISTIC(NumModRMRspBase, "ModR/M stores: RSP base without index");
-STATISTIC(NumModRMRbpFrame,
-          "ModR/M stores: RBP base without index (RBP is the frame pointer)");
-STATISTIC(NumModRMFsRel, "ModR/M stores: FS-relative constant disp");
-STATISTIC(NumModRMFsReg, "ModR/M stores: FS-relative with base/index");
-STATISTIC(NumModRMAbsDisp, "ModR/M stores: absolute disp32 only");
-STATISTIC(NumModRMBaseDisp,
-          "ModR/M stores: [base + disp] (in-place candidate)");
-STATISTIC(NumModRMIndexed, "ModR/M stores: indexed addressing (SIB)");
-STATISTIC(NumModRMAddr32, "ModR/M stores: 32-bit address size");
-STATISTIC(NumModRMGsRel, "ModR/M stores: GS-relative");
-STATISTIC(NumModRMVSIBScatter, "ModR/M stores: AVX-512 VSIB scatter");
-STATISTIC(NumRegDest, "Stores to [reg] given as a register operand "
-                      "(MOVDIR64B/ENQCMD)");
-STATISTIC(NumImplicitStack, "Implicit stores: stack (PUSH/CALL/ENTER)");
-STATISTIC(NumImplicitString, "Implicit stores: string (STOS/MOVS)");
-STATISTIC(NumImplicitMaskMov, "Implicit stores: SIMD MASKMOV*");
-STATISTIC(NumDirectMoffs, "Direct stores: moffs64 (MOV*ao*)");
-STATISTIC(NumInlineAsm, "Opaque mayStore: inline assembly");
-STATISTIC(NumPseudo, "Opaque mayStore: pseudo instructions");
-STATISTIC(NumBarriers, "Non-store mayStore: barriers/side-effects");
 STATISTIC(NumUnknownStores, "Unclassified mayStore instructions");
 
 STATISTIC(NumToMask, "Stores that need a mask");
@@ -54,14 +33,11 @@ STATISTIC(NumMaskedInPlace, "Stores masked in place (btrq on the address reg)");
 STATISTIC(NumDeferred,
           "Stores that need a mask, not masked yet (scratch or EFLAGS)");
 STATISTIC(NumRspMasked, "RSP writes masked");
-STATISTIC(NumRspDeferred,
-          "RSP writes that need a mask, not masked yet (EFLAGS live)");
-
 STATISTIC(NumRspBounded,
           "RSP writes: bounded (push/pop, add/sub/and imm, lea imm(%rsp))");
 STATISTIC(NumRspLeave, "RSP writes: leave");
 STATISTIC(NumRspUnbounded, "RSP writes: unbounded (mov/lea/sub reg/pop)");
-STATISTIC(NumRspUnboundedFlagsLive,
+STATISTIC(NumRspFlagsLive,
           "RSP writes: leave/unbounded with EFLAGS live afterwards");
 
 char X86ShadowStackMaskPass::ID = 0;
@@ -73,90 +49,91 @@ FunctionPass *llvm::createX86ShadowStackMaskPass() {
   return new X86ShadowStackMaskPass();
 }
 
+// Categorie dell'indirizzo di destinazione di una store. Ogni voce genera:
+// il valore di StoreAddrKind, il nome stampato nei log di debug e la
+// statistica NumStore<Nome> con la sua descrizione.
+// Per aggiungere una categoria basta aggiungere una riga qui.
+#define STORE_ADDR_KINDS(X)                                                    \
+  /* ModR/M + SIB: staticamente sicure o gestibili senza scratch */            \
+  /* [rip + disp32] */                                                         \
+  X(ModRM_RipRelative, "ModR/M stores: RIP-relative")                          \
+  /* [rsp + disp] senza index -> sicura se rsp confinato */                    \
+  X(ModRM_RspBase, "ModR/M stores: RSP base without index")                    \
+  /* [rbp + disp] senza index, rbp è il frame pointer */                       \
+  X(ModRM_RbpFrame,                                                            \
+    "ModR/M stores: RBP base without index (RBP is the frame pointer)")        \
+  /* fs:[disp] senza base né index (TLS local-exec) */                         \
+  X(ModRM_FsRelative, "ModR/M stores: FS-relative constant disp")              \
+  /* [disp32] senza base né index */                                           \
+  X(ModRM_AbsDispOnly, "ModR/M stores: absolute disp32 only")                  \
+  /* [base + disp] -> candidata a in-place sandboxing */                       \
+  X(ModRM_BaseDisp, "ModR/M stores: [base + disp] (in-place candidate)")       \
+  /* base/index a 32 bit -> non raggiunge la metà alta */                      \
+  X(ModRM_Addr32, "ModR/M stores: 32-bit address size")                        \
+                                                                               \
+  /* ModR/M + SIB: richiedono calcolo indirizzo + maschera o gestione */       \
+  /* speciale */                                                               \
+  /* [base + index*scale + disp] o [index*scale + disp] */                     \
+  X(ModRM_Indexed, "ModR/M stores: indexed addressing (SIB)")                  \
+  /* fs:[base + index*scale + disp] (TLS initial-exec) */                      \
+  X(ModRM_FsReg, "ModR/M stores: FS-relative with base/index")                 \
+  /* gs:[...] -> da ispezionare / vietare se gs è riservato */                 \
+  X(ModRM_GsRelative, "ModR/M stores: GS-relative")                            \
+  /* AVX-512 scatter con registro indice vettoriale */                         \
+  X(ModRM_VSIB_Scatter, "ModR/M stores: AVX-512 VSIB scatter")                 \
+                                                                               \
+  /* Destinazione in un operando registro, l'operando di memoria è la */       \
+  /* sorgente: MOVDIR64B, ENQCMD, ENQCMDS */                                   \
+  X(RegDest, "Stores to [reg] given as a register operand (MOVDIR64B/ENQCMD)") \
+                                                                               \
+  /* Senza ModR/M + SIB (o con ModR/M usato solo in lettura) */                \
+  /* PUSH*, CALL*, ENTER (scrivono in [rsp]) */                                \
+  X(Implicit_Stack, "Implicit stores: stack (PUSH/CALL/ENTER)")                \
+  /* STOS*, MOVS*, REP_STOS*, REP_MOVS* (scrivono in [rdi]) */                 \
+  X(Implicit_String, "Implicit stores: string (STOS/MOVS)")                    \
+  /* MASKMOVQ / MASKMOVDQU (scrivono in [rdi]) */                              \
+  X(Implicit_MaskMov, "Implicit stores: SIMD MASKMOV*")                        \
+  /* MOV*ao* (indirizzo assoluto 64-bit) */                                    \
+  X(Direct_Moffs, "Direct stores: moffs64 (MOV*ao*)")                          \
+                                                                               \
+  /* Non-store o opache */                                                     \
+  /* Inline assembly (opaco) */                                                \
+  X(InlineAsm, "Opaque mayStore: inline assembly")                             \
+  /* Pseudo istruzioni (espanse più avanti) */                                 \
+  X(Pseudo, "Opaque mayStore: pseudo instructions")                            \
+  /* MFENCE, SFENCE, XSUSLDTRK, PAUSE, ecc. */                                 \
+  X(BarrierOrSideEffect, "Non-store mayStore: barriers/side-effects")
+
 namespace {
-enum class StoreKind {
-  // ModR/M + SIB: staticamente sicure o gestibili senza scratch
-  ModRM_RipRelative, // [rip + disp32]
-  ModRM_RspBase,     // [rsp + disp] senza index -> sicura se rsp confinato
-  ModRM_RbpFrame,    // [rbp + disp] senza index, rbp è il frame pointer
-  ModRM_FsRelative,  // fs:[disp] senza base né index (TLS local-exec)
-  ModRM_AbsDispOnly, // [disp32] senza base né index
-  ModRM_BaseDisp,    // [base + disp] -> candidata a in-place sandboxing
-  ModRM_Addr32,      // base/index a 32 bit -> non raggiunge la metà alta
-
-  // ModR/M + SIB: richiedono calcolo indirizzo + maschera o gestione speciale
-  ModRM_Indexed,      // [base + index*scale + disp] o [index*scale + disp]
-  ModRM_FsReg,        // fs:[base + index*scale + disp] (TLS initial-exec)
-  ModRM_GsRelative,   // gs:[...] -> da ispezionare / vietare se gs è riservato
-  ModRM_VSIB_Scatter, // AVX-512 scatter con registro indice vettoriale
-
-  // Destinazione in un operando registro, l'operando di memoria è la sorgente
-  RegDest, // MOVDIR64B, ENQCMD, ENQCMDS
-
-  // Senza ModR/M + SIB (o con ModR/M usato solo in lettura)
-  Implicit_Stack,   // PUSH*, CALL*, ENTER (scrivono in [rsp])
-  Implicit_String,  // STOS*, MOVS*, REP_STOS*, REP_MOVS* (scrivono in [rdi])
-  Implicit_MaskMov, // MASKMOVQ / MASKMOVDQU (scrivono in [rdi])
-  Direct_Moffs,     // MOV*ao* (indirizzo assoluto 64-bit)
-
-  // Non-store o opache
-  InlineAsm,           // Inline assembly (opaco)
-  Pseudo,              // Pseudo istruzioni (espanse più avanti)
-  BarrierOrSideEffect, // MFENCE, SFENCE, XSUSLDTRK, PAUSE, ecc.
-  Unknown              // Rete di sicurezza: da ispezionare sempre
+enum class StoreAddrKind {
+#define X(Name, Desc) Name,
+  STORE_ADDR_KINDS(X)
+#undef X
 };
 
-enum class RspWriteKind { None, Bounded, Leave, Unbounded };
+// Una statistica per categoria, nello stesso ordine di StoreAddrKind
+llvm::Statistic StoreAddrKindStats[] = {
+#define X(Name, Desc) {DEBUG_TYPE, "NumStore" #Name, Desc},
+    STORE_ADDR_KINDS(X)
+#undef X
+};
+
+const char *const StoreAddrKindNames[] = {
+#define X(Name, Desc) #Name,
+    STORE_ADDR_KINDS(X)
+#undef X
+};
+#undef STORE_ADDR_KINDS
+
+enum class RspUpdateKind { Bounded, Leave, Unbounded };
 
 constexpr MCPhysReg ScratchCandidates[] = {
     X86::R11, X86::R10, X86::R9,  X86::R8,  X86::RCX,
     X86::RDX, X86::RSI, X86::RDI, X86::RAX, X86::RBX,
     X86::R12, X86::R13, X86::R14, X86::R15, X86::RBP};
 
-const char *storeKindToStr(StoreKind K) {
-  switch (K) {
-  case StoreKind::ModRM_RipRelative:
-    return "ModRM_RipRelative";
-  case StoreKind::ModRM_RspBase:
-    return "ModRM_RspBase";
-  case StoreKind::ModRM_RbpFrame:
-    return "ModRM_RbpFrame";
-  case StoreKind::ModRM_FsRelative:
-    return "ModRM_FsRelative";
-  case StoreKind::ModRM_AbsDispOnly:
-    return "ModRM_AbsDispOnly";
-  case StoreKind::ModRM_BaseDisp:
-    return "ModRM_BaseDisp";
-  case StoreKind::ModRM_Addr32:
-    return "ModRM_Addr32";
-  case StoreKind::ModRM_Indexed:
-    return "ModRM_Indexed";
-  case StoreKind::ModRM_FsReg:
-    return "ModRM_FsReg";
-  case StoreKind::ModRM_GsRelative:
-    return "ModRM_GsRelative";
-  case StoreKind::ModRM_VSIB_Scatter:
-    return "ModRM_VSIB_Scatter";
-  case StoreKind::RegDest:
-    return "RegDest";
-  case StoreKind::Implicit_Stack:
-    return "Implicit_Stack";
-  case StoreKind::Implicit_String:
-    return "Implicit_String";
-  case StoreKind::Implicit_MaskMov:
-    return "Implicit_MaskMov";
-  case StoreKind::Direct_Moffs:
-    return "Direct_Moffs";
-  case StoreKind::InlineAsm:
-    return "InlineAsm";
-  case StoreKind::Pseudo:
-    return "Pseudo";
-  case StoreKind::BarrierOrSideEffect:
-    return "BarrierOrSideEffect";
-  case StoreKind::Unknown:
-    return "Unknown";
-  }
-  return "Invalid";
+[[maybe_unused]] const char *storeKindToStr(StoreAddrKind K) {
+  return StoreAddrKindNames[static_cast<unsigned>(K)];
 }
 
 bool isVectorReg(Register Reg) {
@@ -275,147 +252,136 @@ bool isNonStoreModRM(unsigned Opc) {
   }
 }
 
+enum class MaskMode { InPlace, WithScratch, SpillScratch };
+
+struct StoreMaskPlan {
+  MachineInstr *MI;
+  MaskMode Mode;
+  Register TargetReg; // BaseReg se InPlace, ScratchReg se WithScratch, NoReg se
+                      // SpillScratch
+  bool FlagsLive;
+};
+
+std::optional<unsigned> getMemOpIdx(const MachineInstr &MI) {
+  const auto &Desc = MI.getDesc();
+  int Idx = X86II::getMemoryOperandNo(Desc.TSFlags);
+  if (Idx < 0) {
+    return std::nullopt;
+  }
+
+  unsigned MemIdx = static_cast<unsigned>(Idx + X86II::getOperandBias(Desc));
+  if (MemIdx + X86::AddrNumOperands > MI.getNumOperands()) {
+    return std::nullopt;
+  }
+
+  return MemIdx;
+}
+
+// Registro che contiene già tutto l'indirizzo di destinazione e che si può
+// mascherare in place, oppure un registro nullo se serve uno scratch
+Register inPlaceReg(const MachineInstr &MI, StoreAddrKind K) {
+  switch (K) {
+  case StoreAddrKind::ModRM_BaseDisp:
+  case StoreAddrKind::ModRM_RbpFrame: {
+    auto MemIdx = getMemOpIdx(MI);
+    if (!MemIdx || !MI.getOperand(*MemIdx + X86::AddrDisp).isImm()) {
+      return Register();
+    }
+
+    return MI.getOperand(*MemIdx + X86::AddrBaseReg).getReg();
+  }
+  case StoreAddrKind::Implicit_String:
+  case StoreAddrKind::Implicit_MaskMov:
+    return X86::RDI;
+  case StoreAddrKind::RegDest:
+    return MI.getOperand(0).getReg();
+  default:
+    return Register();
+  }
+}
+
+Register findScratch(const MachineInstr &MI, const LiveRegUnits &LiveBefore,
+                     const MachineRegisterInfo &MRI,
+                     const TargetRegisterInfo *TRI) {
+  for (auto R : ScratchCandidates) {
+    if (!MRI.isReserved(R) && !MI.readsRegister(R, TRI) &&
+        !MI.modifiesRegister(R, TRI) && LiveBefore.available(R)) {
+      return R;
+    }
+  }
+
+  return Register();
+}
+
+StoreMaskPlan planStoreMask(MachineInstr &MI, StoreAddrKind Kind,
+                            const LiveRegUnits &LiveBefore,
+                            const MachineRegisterInfo &MRI,
+                            const TargetRegisterInfo *TRI) {
+  bool FlagsLive = !LiveBefore.available(X86::EFLAGS);
+
+  if (Register BaseReg = inPlaceReg(MI, Kind)) {
+    return {&MI, MaskMode::InPlace, BaseReg, FlagsLive};
+  }
+
+  if (Register ScratchReg = findScratch(MI, LiveBefore, MRI, TRI)) {
+    return {&MI, MaskMode::WithScratch, ScratchReg, FlagsLive};
+  }
+
+  return {&MI, MaskMode::SpillScratch, Register(), FlagsLive};
+}
+
 struct Classifier {
   const TargetRegisterInfo *TRI;
   const TargetRegisterClass *GR32;
   bool HasFP; // RBP è riservato come frame pointer
 
-  StoreKind classify(const MachineInstr &MI) const;
-  RspWriteKind classifyRspWrite(const MachineInstr &MI) const;
+  std::optional<RspUpdateKind> classifyRspUpdate(const MachineInstr &MI) const;
+  std::optional<StoreAddrKind> classifyStoreAddr(const MachineInstr &MI) const;
 };
 
-StoreKind Classifier::classify(const MachineInstr &MI) const {
-  if (MI.isInlineAsm()) {
-    return StoreKind::InlineAsm;
-  }
-
-  const auto &Desc = MI.getDesc();
-  auto Opc = MI.getOpcode();
-  auto TSFlags = Desc.TSFlags;
-  if (MI.isPseudo() || X86II::isPseudo(TSFlags)) {
-    return StoreKind::Pseudo;
-  }
-
-  auto Form = TSFlags & X86II::FormMask;
-  if (MI.isCall() || isStackImplicitWrite(Opc)) {
-    return StoreKind::Implicit_Stack;
-  }
-
-  if (isMaskMov(Opc)) {
-    return StoreKind::Implicit_MaskMov;
-  }
-
-  if (isRegDest(Opc)) {
-    // $dst è l'operando 0; con un registro a 32 bit l'indirizzo è a 32 bit
-    if (GR32->contains(MI.getOperand(0).getReg())) {
-      return StoreKind::ModRM_Addr32;
-    }
-    return StoreKind::RegDest;
-  }
-
-  if (Form == X86II::RawFrmMemOffs) {
-    return StoreKind::Direct_Moffs;
-  }
-
-  if (Form == X86II::RawFrmDst || Form == X86II::RawFrmDstSrc ||
-      (Form == X86II::RawFrm && (TSFlags & X86II::REP))) {
-    return StoreKind::Implicit_String;
-  }
-
-  if (isNonStoreModRM(Opc)) {
-    return StoreKind::BarrierOrSideEffect;
-  }
-
-  auto MemOpIdx = X86II::getMemoryOperandNo(TSFlags);
-  if (MemOpIdx >= 0) {
-    MemOpIdx += X86II::getOperandBias(Desc);
-    if (MemOpIdx + X86::AddrNumOperands >
-        static_cast<int>(MI.getNumOperands())) {
-      return StoreKind::Unknown;
-    }
-
-    const auto &BaseOp = MI.getOperand(MemOpIdx + X86::AddrBaseReg);
-    const auto &IndexOp = MI.getOperand(MemOpIdx + X86::AddrIndexReg);
-    const auto &SegOp = MI.getOperand(MemOpIdx + X86::AddrSegmentReg);
-    auto BaseReg = BaseOp.isReg() ? BaseOp.getReg() : Register();
-    auto IndexReg = IndexOp.isReg() ? IndexOp.getReg() : Register();
-    auto SegReg = SegOp.isReg() ? SegOp.getReg() : Register();
-    if (isVectorReg(IndexReg)) {
-      return StoreKind::ModRM_VSIB_Scatter;
-    }
-
-    if (SegReg == X86::GS) {
-      return StoreKind::ModRM_GsRelative;
-    }
-
-    // L'address size a 32 bit va controllato prima di FS: l'indirizzo
-    // lineare è fs_base + zext32(addr) e fs_base è un indirizzo user
-    // (arch_prctl lo verifica), quindi neanche fs:[r32] può raggiungere la
-    // metà alta. Controllando prima FS, queste store finirebbero in
-    // ModRM_FsReg e verrebbero mascherate senza motivo.
-    if ((BaseReg.isValid() && GR32->contains(BaseReg)) ||
-        (IndexReg.isValid() && GR32->contains(IndexReg))) {
-      return StoreKind::ModRM_Addr32;
-    }
-
-    if (SegReg == X86::FS) {
-      if (!BaseReg.isValid() && !IndexReg.isValid()) {
-        return StoreKind::ModRM_FsRelative;
-      }
-      return StoreKind::ModRM_FsReg;
-    }
-
-    if (IndexReg.isValid()) {
-      return StoreKind::ModRM_Indexed;
-    }
-
-    if (!BaseReg.isValid()) {
-      return StoreKind::ModRM_AbsDispOnly;
-    }
-
-    if (BaseReg == X86::RIP) {
-      return StoreKind::ModRM_RipRelative;
-    }
-
-    if (BaseReg == X86::RSP) {
-      return StoreKind::ModRM_RspBase;
-    }
-
-    if (BaseReg == X86::RBP && HasFP) {
-      return StoreKind::ModRM_RbpFrame;
-    }
-
-    return StoreKind::ModRM_BaseDisp;
-  }
-
-  if (MI.getNumExplicitOperands() == 0 || Desc.hasUnmodeledSideEffects() ||
-      Form == X86II::MRMSrcReg || Form == X86II::MRM0r)
-    return StoreKind::BarrierOrSideEffect;
-
-  return StoreKind::Unknown;
-}
-
-RspWriteKind Classifier::classifyRspWrite(const MachineInstr &MI) const {
+/// Ci sono alcune istruzioni come call e push che usano il registro %rsp in
+/// modo implicito, in questo caso abbiamo due opzioni:
+/// * Maschera all'uso: mascherare il registro %rsp prima di ogni istruzione che
+/// usi %rsp in questo modo,
+/// * Maschera alla definizione: mascherare il registro %rsp quando viene
+/// modificato.
+/// Attualmente stiamo usando la seconda strategia perché le istruzioni da
+/// coprire sono molto meno frequenti di quelle che usano %rsp indirettamente e
+/// inoltre tutte le istruzioni che ne fanno quell'uso modificano %rsp di un
+/// piccolo offset.
+/// ATTENZIONE: la seconda strategia è sicuramente più efficiente ma è
+/// particolarmente esposta alle modifiche di %rsp effettuate da codice non
+/// istrumentato come quello che si trova all'interno di glibc. Vulnerabilità
+/// note:
+/// * longjmp/setjmp
+/// * unwinder delle eccezioni di C++ (libgcc)
+/// * setcontext/swapcontext
+/// * sigreturn
+std::optional<RspUpdateKind>
+Classifier::classifyRspUpdate(const MachineInstr &MI) const {
   if (MI.isCall() || MI.isReturn() || !MI.modifiesRegister(X86::RSP, TRI)) {
-    return RspWriteKind::None;
+    return std::nullopt;
   }
 
   if (MI.isInlineAsm()) {
-    return RspWriteKind::Unbounded;
+    return RspUpdateKind::Unbounded;
   }
 
   auto Opc = MI.getOpcode();
   if (Opc == X86::LEAVE || Opc == X86::LEAVE64) {
-    return RspWriteKind::Leave;
+    return RspUpdateKind::Leave;
   }
 
   // Le definizioni implicite di RSP sono push/pop/pushf/popf/enter
-  auto ExplicitDef = llvm::any_of(MI.operands(), [&](const MachineOperand &MO) {
-    return MO.isReg() && MO.isDef() && !MO.isImplicit() && MO.getReg() &&
-           TRI->regsOverlap(MO.getReg(), X86::RSP);
+  auto IsExplicit = llvm::any_of(MI.operands(), [&](const MachineOperand &MO) {
+    return MO.isReg() &&                            // l'operando è un registro
+           MO.isDef() &&                            // viene scritto
+           !MO.isImplicit() &&                      // è esplicito
+           MO.getReg() &&                           // non è il registro nullo
+           TRI->regsOverlap(MO.getReg(), X86::RSP); // RSP, ESP, SP, SPL
   });
-  if (!ExplicitDef) {
-    return RspWriteKind::Bounded;
+  if (!IsExplicit) {
+    return RspUpdateKind::Bounded;
   }
 
   switch (Opc) {
@@ -425,82 +391,177 @@ RspWriteKind Classifier::classifyRspWrite(const MachineInstr &MI) const {
   case X86::SUB64ri32:
   case X86::AND64ri8:
   case X86::AND64ri32:
-    return RspWriteKind::Bounded;
+    // Queste istruzioni modificano lo stack pointer usando operazioni
+    // aritmetiche o logiche con operandi al più di 32 bit, spostano RSP di al
+    // più ±2³¹ (o azzerano bit): partendo dalla metà bassa si resta lì, si
+    // entra nella zona non canonica o si arriva negli ultimi 2 GiB, mai nello
+    // shadow
+    return RspUpdateKind::Bounded;
   case X86::LEA64r: {
-    auto Base = MI.getOperand(1 + X86::AddrBaseReg).getReg();
-    if (Base == X86::RSP && !MI.getOperand(1 + X86::AddrIndexReg).getReg() &&
-        MI.getOperand(1 + X86::AddrDisp).isImm() &&
-        !MI.getOperand(1 + X86::AddrSegmentReg).getReg()) {
-      return RspWriteKind::Bounded;
+    auto Mem = getMemOpIdx(MI);
+    // bounded solo se è esattamente RSP + imm32: base RSP, niente index, disp
+    // immediato, niente segmento. Se base non è RSP non è possibile fare
+    // ipotesi sul nuovo valore di RSP La presenza dell'indice renderebbe il
+    // registro tramite il quale si calcola il valore di RSP un valore
+    // arbitrario Un valore immediato è al più 32 bit quindi se RSP è il
+    // registro base non c'è pericolo che l'indirizzo finale calcolato da lea
+    // possa andare a toccare la parte alta dello spazio d'indirizzamento Se non
+    // è stato specificato nessun prefisso di segmento (e valgono le condizioni
+    // sopra) allora non è possibile che rsp punterà nella zona protetta
+    if (Mem && MI.getOperand(*Mem + X86::AddrBaseReg).getReg() == X86::RSP &&
+        !MI.getOperand(*Mem + X86::AddrIndexReg).getReg() &&
+        MI.getOperand(*Mem + X86::AddrDisp).isImm() &&
+        !MI.getOperand(*Mem + X86::AddrSegmentReg).getReg()) {
+      return RspUpdateKind::Bounded;
     }
-    return RspWriteKind::Unbounded;
+
+    return RspUpdateKind::Unbounded;
   }
   default:
-    return RspWriteKind::Unbounded;
+    return RspUpdateKind::Unbounded;
   }
 }
 
-bool needsMask(StoreKind K) {
+std::optional<StoreAddrKind>
+Classifier::classifyStoreAddr(const MachineInstr &MI) const {
+  if (MI.isInlineAsm()) {
+    return StoreAddrKind::InlineAsm;
+  }
+
+  const auto &Desc = MI.getDesc();
+  auto Opc = MI.getOpcode();
+  auto TSFlags = Desc.TSFlags;
+  if (MI.isPseudo() || X86II::isPseudo(TSFlags)) {
+    return StoreAddrKind::Pseudo;
+  }
+
+  auto Form = TSFlags & X86II::FormMask;
+  if (MI.isCall() || isStackImplicitWrite(Opc)) {
+    return StoreAddrKind::Implicit_Stack;
+  }
+
+  if (isMaskMov(Opc)) {
+    return StoreAddrKind::Implicit_MaskMov;
+  }
+
+  if (isRegDest(Opc)) {
+    // $dst è l'operando 0; con un registro a 32 bit l'indirizzo è a 32 bit
+    if (GR32->contains(MI.getOperand(0).getReg())) {
+      return StoreAddrKind::ModRM_Addr32;
+    }
+
+    return StoreAddrKind::RegDest;
+  }
+
+  if (Form == X86II::RawFrmMemOffs) {
+    return StoreAddrKind::Direct_Moffs;
+  }
+
+  if (Form == X86II::RawFrmDst || Form == X86II::RawFrmDstSrc ||
+      (Form == X86II::RawFrm && (TSFlags & X86II::REP))) {
+    return StoreAddrKind::Implicit_String;
+  }
+
+  if (isNonStoreModRM(Opc)) {
+    return StoreAddrKind::BarrierOrSideEffect;
+  }
+
+  auto MemOpIdx = X86II::getMemoryOperandNo(TSFlags);
+  if (MemOpIdx >= 0) {
+    MemOpIdx += X86II::getOperandBias(Desc);
+    if (MemOpIdx + X86::AddrNumOperands >
+        static_cast<int>(MI.getNumOperands())) {
+      return std::nullopt;
+    }
+
+    const auto &BaseOp = MI.getOperand(MemOpIdx + X86::AddrBaseReg);
+    const auto &IndexOp = MI.getOperand(MemOpIdx + X86::AddrIndexReg);
+    const auto &SegOp = MI.getOperand(MemOpIdx + X86::AddrSegmentReg);
+    auto BaseReg = BaseOp.isReg() ? BaseOp.getReg() : Register();
+    auto IndexReg = IndexOp.isReg() ? IndexOp.getReg() : Register();
+    auto SegReg = SegOp.isReg() ? SegOp.getReg() : Register();
+    if (isVectorReg(IndexReg)) {
+      return StoreAddrKind::ModRM_VSIB_Scatter;
+    }
+
+    if (SegReg == X86::GS) {
+      return StoreAddrKind::ModRM_GsRelative;
+    }
+
+    // L'address size a 32 bit va controllato prima di FS: l'indirizzo
+    // lineare è fs_base + zext32(addr) e fs_base è un indirizzo user
+    // (arch_prctl lo verifica), quindi neanche fs:[r32] può raggiungere la
+    // metà alta. Controllando prima FS, queste store finirebbero in
+    // ModRM_FsReg e verrebbero mascherate senza motivo.
+    if ((BaseReg.isValid() && GR32->contains(BaseReg)) ||
+        (IndexReg.isValid() && GR32->contains(IndexReg))) {
+      return StoreAddrKind::ModRM_Addr32;
+    }
+
+    if (SegReg == X86::FS) {
+      if (!BaseReg.isValid() && !IndexReg.isValid()) {
+        return StoreAddrKind::ModRM_FsRelative;
+      }
+
+      return StoreAddrKind::ModRM_FsReg;
+    }
+
+    if (IndexReg.isValid()) {
+      return StoreAddrKind::ModRM_Indexed;
+    }
+
+    if (!BaseReg.isValid()) {
+      return StoreAddrKind::ModRM_AbsDispOnly;
+    }
+
+    if (BaseReg == X86::RIP) {
+      return StoreAddrKind::ModRM_RipRelative;
+    }
+
+    if (BaseReg == X86::RSP) {
+      return StoreAddrKind::ModRM_RspBase;
+    }
+
+    if (BaseReg == X86::RBP && HasFP) {
+      return StoreAddrKind::ModRM_RbpFrame;
+    }
+
+    return StoreAddrKind::ModRM_BaseDisp;
+  }
+
+  if (MI.getNumExplicitOperands() == 0 || Desc.hasUnmodeledSideEffects() ||
+      Form == X86II::MRMSrcReg || Form == X86II::MRM0r) {
+    return StoreAddrKind::BarrierOrSideEffect;
+  }
+
+  return std::nullopt;
+}
+
+bool storeAddrNeedsMask(StoreAddrKind K) {
   switch (K) {
-  case StoreKind::ModRM_RbpFrame:
-  case StoreKind::ModRM_BaseDisp:
-  case StoreKind::ModRM_Indexed:
-  case StoreKind::ModRM_FsReg:
-  case StoreKind::RegDest:
-  case StoreKind::Implicit_String:
-  case StoreKind::Implicit_MaskMov:
+  case StoreAddrKind::ModRM_RbpFrame:
+  case StoreAddrKind::ModRM_BaseDisp:
+  case StoreAddrKind::ModRM_Indexed:
+  case StoreAddrKind::ModRM_FsReg:
+  case StoreAddrKind::RegDest:
+  case StoreAddrKind::Implicit_String:
+  case StoreAddrKind::Implicit_MaskMov:
     return true;
   default:
     return false;
   }
 }
 
-// Store reali (o potenziali) che la fase 2 non sa mascherare: sono buchi
-// nella protezione, non store sicure
-bool isUnmaskable(StoreKind K) {
+// Store reali (o potenziali) attualmente il pass non è in grado di proteggere
+bool isUnmaskableStore(StoreAddrKind K) {
   switch (K) {
-  case StoreKind::ModRM_GsRelative:
-  case StoreKind::ModRM_VSIB_Scatter:
-  case StoreKind::InlineAsm:
-  case StoreKind::Pseudo:
-  case StoreKind::Unknown:
+  case StoreAddrKind::ModRM_GsRelative:
+  case StoreAddrKind::ModRM_VSIB_Scatter:
+  case StoreAddrKind::InlineAsm:
+  case StoreAddrKind::Pseudo:
     return true;
   default:
     return false;
-  }
-}
-
-// [reg + imm]: la maschera si applica in-place sul registro base
-bool canMaskInPlace(const MachineInstr &MI) {
-  auto MemOpIdx = X86II::getMemoryOperandNo(MI.getDesc().TSFlags);
-  if (MemOpIdx < 0)
-    return false;
-  MemOpIdx += X86II::getOperandBias(MI.getDesc());
-  const auto &Disp = MI.getOperand(MemOpIdx + X86::AddrDisp);
-  return Disp.isImm(); // Shadow stack non può stare negli ultimi 2GB degli
-                       // indirizzi lato kernel
-}
-
-// Registro che contiene già tutto l'indirizzo di destinazione e che si può
-// mascherare in place, oppure un registro nullo se serve uno scratch
-Register inPlaceReg(const MachineInstr &MI, StoreKind K) {
-  switch (K) {
-  case StoreKind::ModRM_BaseDisp:
-  case StoreKind::ModRM_RbpFrame: {
-    if (!canMaskInPlace(MI)) {
-      return Register();
-    }
-    auto MemOpIdx = X86II::getMemoryOperandNo(MI.getDesc().TSFlags) +
-                    X86II::getOperandBias(MI.getDesc());
-    return MI.getOperand(MemOpIdx + X86::AddrBaseReg).getReg();
-  }
-  case StoreKind::Implicit_String:
-  case StoreKind::Implicit_MaskMov:
-    return X86::RDI;
-  case StoreKind::RegDest:
-    return MI.getOperand(0).getReg();
-  default:
-    return Register();
   }
 }
 
@@ -514,80 +575,67 @@ void emitMask(MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
       ->addRegisterDead(X86::EFLAGS, TRI);
 }
 
-bool hasFreeScratch(const MachineInstr &MI, const LiveRegUnits &LiveBefore,
-                    const MachineRegisterInfo &MRI,
-                    const TargetRegisterInfo *TRI) {
-  return llvm::any_of(ScratchCandidates, [&](MCPhysReg R) {
-    return !MRI.isReserved(R) && !MI.readsRegister(R, TRI) &&
-           !MI.modifiesRegister(R, TRI) && LiveBefore.available(R);
-  });
-}
-
-void updateStat(StoreKind K) {
-  ++NumTotalMayStore;
-  switch (K) {
-  case StoreKind::ModRM_RipRelative:
-    ++NumModRMRipRel;
-    break;
-  case StoreKind::ModRM_RspBase:
-    ++NumModRMRspBase;
-    break;
-  case StoreKind::ModRM_RbpFrame:
-    ++NumModRMRbpFrame;
-    break;
-  case StoreKind::ModRM_FsRelative:
-    ++NumModRMFsRel;
-    break;
-  case StoreKind::ModRM_AbsDispOnly:
-    ++NumModRMAbsDisp;
-    break;
-  case StoreKind::ModRM_BaseDisp:
-    ++NumModRMBaseDisp;
-    break;
-  case StoreKind::ModRM_Addr32:
-    ++NumModRMAddr32;
-    break;
-  case StoreKind::ModRM_Indexed:
-    ++NumModRMIndexed;
-    break;
-  case StoreKind::ModRM_FsReg:
-    ++NumModRMFsReg;
-    break;
-  case StoreKind::ModRM_GsRelative:
-    ++NumModRMGsRel;
-    break;
-  case StoreKind::ModRM_VSIB_Scatter:
-    ++NumModRMVSIBScatter;
-    break;
-  case StoreKind::RegDest:
-    ++NumRegDest;
-    break;
-  case StoreKind::Implicit_Stack:
-    ++NumImplicitStack;
-    break;
-  case StoreKind::Implicit_String:
-    ++NumImplicitString;
-    break;
-  case StoreKind::Implicit_MaskMov:
-    ++NumImplicitMaskMov;
-    break;
-  case StoreKind::Direct_Moffs:
-    ++NumDirectMoffs;
-    break;
-  case StoreKind::InlineAsm:
-    ++NumInlineAsm;
-    break;
-  case StoreKind::Pseudo:
-    ++NumPseudo;
-    break;
-  case StoreKind::BarrierOrSideEffect:
-    ++NumBarriers;
-    break;
-  case StoreKind::Unknown:
-    ++NumUnknownStores;
-    break;
+void updateMaskStat(const StoreMaskPlan &Plan) {
+  ++NumToMask;
+  auto NoScratch = Plan.Mode == MaskMode::SpillScratch;
+  if (Plan.FlagsLive) {
+    ++NumToMaskFlagsLive;
+  }
+  if (NoScratch) {
+    ++NumToMaskNoScratch;
+  }
+  if (Plan.FlagsLive && NoScratch) {
+    ++NumToMaskFlagsLiveNoScratch;
   }
 }
+
+void updateRspStat(RspUpdateKind K, bool FlagsLive) {
+  switch (K) {
+  case RspUpdateKind::Bounded:
+    ++NumRspBounded;
+    return;
+  case RspUpdateKind::Leave:
+    ++NumRspLeave;
+    break;
+  case RspUpdateKind::Unbounded:
+    ++NumRspUnbounded;
+    break;
+  }
+
+  if (FlagsLive) {
+    ++NumRspFlagsLive;
+  }
+}
+
+void updateStat(std::optional<StoreAddrKind> K) {
+  ++NumTotalMayStore;
+  if (!K) {
+    ++NumUnknownStores;
+    return;
+  }
+
+  ++StoreAddrKindStats[static_cast<unsigned>(*K)];
+}
+
+void emitMasks(ArrayRef<StoreMaskPlan> StorePlans,
+               ArrayRef<MachineInstr *> RspLocations,
+               const TargetInstrInfo *TII, const TargetRegisterInfo *TRI) {
+  for (const auto &Plan : StorePlans) {
+    assert(Plan.Mode == MaskMode::InPlace && !Plan.FlagsLive &&
+           "Unhandled StoreMaskPlan mode");
+    auto *MI = Plan.MI;
+    emitMask(*MI->getParent(), MI->getIterator(), MI->getDebugLoc(),
+             Plan.TargetReg, TII, TRI);
+    ++NumMaskedInPlace;
+  }
+
+  for (auto *MI : RspLocations) {
+    emitMask(*MI->getParent(), std::next(MI->getIterator()), MI->getDebugLoc(),
+             X86::RSP, TII, TRI);
+    ++NumRspMasked;
+  }
+}
+
 } // namespace
 
 bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
@@ -605,10 +653,8 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
   Classifier C{TRI, TRI->getRegClass(X86::GR32RegClassID),
                ST.getFrameLowering()->hasFP(MF)};
 
-  // Fase 1: analisi. Si raccolgono i punti da mascherare senza modificare
-  // il blocco, altrimenti la scansione all'indietro rivedrebbe le maschere
-  SmallVector<std::pair<MachineInstr *, Register>, 32> StoreSites;
-  SmallVector<MachineInstr *, 8> RspSites;
+  SmallVector<StoreMaskPlan, 32> StoreLocations;
+  SmallVector<MachineInstr *, 8> RspLocations;
   LiveRegUnits Units(*TRI);
   for (auto &MBB : MF) {
     Units.clear();
@@ -618,97 +664,67 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
         continue;
       }
 
-      // Units: registri vivi *dopo* MI (la maschera di RSP va dopo MI)
-      auto K = C.classifyRspWrite(MI);
-      switch (K) {
-      case RspWriteKind::None:
-        break;
-      case RspWriteKind::Bounded:
-        ++NumRspBounded;
-        break;
-      case RspWriteKind::Leave:
-      case RspWriteKind::Unbounded: {
-        if (K == RspWriteKind::Leave) {
-          ++NumRspLeave;
-        } else {
-          ++NumRspUnbounded;
-        }
+      if (auto K = C.classifyRspUpdate(MI)) {
         auto FlagsLive = !Units.available(X86::EFLAGS);
-        if (FlagsLive) {
-          ++NumRspUnboundedFlagsLive;
-          ++NumRspDeferred;
-        } else {
-          RspSites.push_back(&MI);
+        updateRspStat(*K, FlagsLive);
+
+        if (*K != RspUpdateKind::Bounded) {
+          // ATTENZIONE: Attualmente i blocchi di codice dove EFLAGS sono vivi
+          // non vengono coperti.
+          if (!FlagsLive) {
+            RspLocations.push_back(&MI);
+          }
+
+          LLVM_DEBUG(dbgs() << "  ["
+                            << (*K == RspUpdateKind::Leave ? "RSP leave"
+                                                           : "RSP unbounded")
+                            << (FlagsLive ? ", flags" : "") << "] ";
+                     MI.print(dbgs()));
         }
-        LLVM_DEBUG(dbgs() << "  [RSP write" << (FlagsLive ? ", flags" : "")
-                          << "] ";
-                   MI.print(dbgs()));
-        break;
-      }
       }
 
-      // Units: registri vivi *prima* di MI (la maschera delle store va prima)
+      // La maschera su %rsp viene inserita dopo l'istruzione che la modifica
+      // quindi è necessario conoscere lo stato di liveness dei registri dopo
+      // l'istruzione.
+      // La maschera sulle store d'interesse deve essere inserita prima
+      // dell'istruzione quindi è necessario conoscere lo stato di liveness dei
+      // registri prima della suddetta.
       Units.stepBackward(MI);
-
       if (!MI.mayStore() || MI.isMetaInstruction()) {
         continue;
       }
 
-      auto Kind = C.classify(MI);
-      updateStat(Kind);
-      if (isUnmaskable(Kind)) {
+      auto KO = C.classifyStoreAddr(MI);
+      updateStat(KO);
+      if (!KO || isUnmaskableStore(*KO)) {
         ++NumUnmaskable;
       }
-
-      auto FlagsLive = false;
-      auto NoScratch = false;
-      auto Masked = false;
-      if (needsMask(Kind)) {
-        ++NumToMask;
-        FlagsLive = !Units.available(X86::EFLAGS);
-        auto Reg = inPlaceReg(MI, Kind);
-        auto Scratch = !Reg.isValid();
-        NoScratch = Scratch && !hasFreeScratch(MI, Units, MRI, TRI);
-        if (FlagsLive) {
-          ++NumToMaskFlagsLive;
-        }
-        if (NoScratch) {
-          ++NumToMaskNoScratch;
-        }
-        if (FlagsLive && NoScratch) {
-          ++NumToMaskFlagsLiveNoScratch;
-        }
-
-        // Per ora solo il caso più semplice: maschera in place con EFLAGS
-        // morti. Scratch e salvataggio dei flag arriveranno dopo
-        if (!Scratch && !FlagsLive) {
-          StoreSites.push_back({&MI, Reg});
-          Masked = true;
-        } else {
-          ++NumDeferred;
-        }
+      if (!KO || !storeAddrNeedsMask(*KO)) {
+        LLVM_DEBUG(dbgs() << "  [" << (KO ? storeKindToStr(*KO) : "Unknown")
+                          << "] ";
+                   MI.print(dbgs()));
+        continue;
       }
 
-      LLVM_DEBUG(dbgs() << "  [" << storeKindToStr(Kind)
-                        << (FlagsLive ? ", flags" : "")
-                        << (NoScratch ? ", no-scratch" : "")
-                        << (Masked ? ", masked" : "") << "] ";
-                 MI.print(dbgs()));
+      auto Kind = *KO;
+      auto Plan = planStoreMask(MI, Kind, Units, MRI, TRI);
+      updateMaskStat(Plan);
+      auto Masked = Plan.Mode == MaskMode::InPlace && !Plan.FlagsLive;
+      if (Masked) {
+        StoreLocations.push_back(Plan);
+      } else {
+        ++NumDeferred;
+      }
+
+      LLVM_DEBUG(
+          dbgs() << "  [" << storeKindToStr(Kind)
+                 << (Plan.FlagsLive ? ", flags" : "")
+                 << (Plan.Mode == MaskMode::SpillScratch ? ", no-scratch" : "")
+                 << (Masked ? ", masked" : "") << "] ";
+          MI.print(dbgs()));
     }
   }
 
-  // Fase 2: emissione
-  for (auto [MI, Reg] : StoreSites) {
-    emitMask(*MI->getParent(), MI->getIterator(), MI->getDebugLoc(), Reg, TII,
-             TRI);
-    ++NumMaskedInPlace;
-  }
-
-  for (auto *MI : RspSites) {
-    emitMask(*MI->getParent(), std::next(MI->getIterator()), MI->getDebugLoc(),
-             X86::RSP, TII, TRI);
-    ++NumRspMasked;
-  }
-
-  return !StoreSites.empty() || !RspSites.empty();
+  emitMasks(StoreLocations, RspLocations, TII, TRI);
+  return !StoreLocations.empty() || !RspLocations.empty();
 }
