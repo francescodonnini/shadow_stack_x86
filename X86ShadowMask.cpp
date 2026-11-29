@@ -39,6 +39,8 @@ STATISTIC(NumRspLeave, "RSP writes: leave");
 STATISTIC(NumRspUnbounded, "RSP writes: unbounded (mov/lea/sub reg/pop)");
 STATISTIC(NumRspFlagsLive,
           "RSP writes: leave/unbounded with EFLAGS live afterwards");
+STATISTIC(NumMaskedWithScratch,
+          "Stores masked via LEA + btrq using a free scratch register");
 
 char X86ShadowStackMaskPass::ID = 0;
 
@@ -575,6 +577,49 @@ void emitMask(MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
       ->addRegisterDead(X86::EFLAGS, TRI);
 }
 
+// Materializza l'indirizzo effettivo in Scratch con LEA64r, applica btrq $63
+// e riscrive l'operando di memoria di MI in [Scratch] (preservando eventuale
+// FS).
+void emitScratchMask(MachineInstr &MI, Register Scratch,
+                     const TargetInstrInfo *TII,
+                     const TargetRegisterInfo *TRI) {
+  auto MemIdx = getMemOpIdx(MI);
+  assert(MemIdx && "WithScratch requires a ModR/M memory operand");
+
+  auto &MBB = *MI.getParent();
+  auto InsertPt = MI.getIterator();
+  const auto &DL = MI.getDebugLoc();
+
+  auto BaseOp = MI.getOperand(*MemIdx + X86::AddrBaseReg);
+  auto ScaleOp = MI.getOperand(*MemIdx + X86::AddrScaleAmt);
+  auto IndexOp = MI.getOperand(*MemIdx + X86::AddrIndexReg);
+  auto DispOp = MI.getOperand(*MemIdx + X86::AddrDisp);
+
+  // Rimuove isKill per non invalidare eventuali altri usi in MI (es. dato
+  // sorgente)
+  if (BaseOp.isReg())
+    BaseOp.setIsKill(false);
+  if (IndexOp.isReg())
+    IndexOp.setIsKill(false);
+
+  // LEA64r: 1 def + 5 operandi di memoria (segmento sempre NoReg)
+  BuildMI(MBB, InsertPt, DL, TII->get(X86::LEA64r), Scratch)
+      .add(BaseOp)
+      .add(ScaleOp)
+      .add(IndexOp)
+      .add(DispOp)
+      .addReg(0);
+
+  emitMask(MBB, InsertPt, DL, Scratch, TII, TRI);
+
+  // Riscrive l'operando di memoria di MI in [Scratch] mantenendo AddrSegmentReg
+  MI.getOperand(*MemIdx + X86::AddrBaseReg).ChangeToRegister(Scratch, false);
+  MI.getOperand(*MemIdx + X86::AddrScaleAmt).ChangeToImmediate(1);
+  MI.getOperand(*MemIdx + X86::AddrIndexReg)
+      .ChangeToRegister(Register(), false);
+  MI.getOperand(*MemIdx + X86::AddrDisp).ChangeToImmediate(0);
+}
+
 void updateMaskStat(const StoreMaskPlan &Plan) {
   ++NumToMask;
   auto NoScratch = Plan.Mode == MaskMode::SpillScratch;
@@ -621,12 +666,21 @@ void emitMasks(ArrayRef<StoreMaskPlan> StorePlans,
                ArrayRef<MachineInstr *> RspLocations,
                const TargetInstrInfo *TII, const TargetRegisterInfo *TRI) {
   for (const auto &Plan : StorePlans) {
-    assert(Plan.Mode == MaskMode::InPlace && !Plan.FlagsLive &&
-           "Unhandled StoreMaskPlan mode");
+    assert(!Plan.FlagsLive && "EFLAGS-live masking not implemented yet");
     auto *MI = Plan.MI;
-    emitMask(*MI->getParent(), MI->getIterator(), MI->getDebugLoc(),
-             Plan.TargetReg, TII, TRI);
-    ++NumMaskedInPlace;
+    switch (Plan.Mode) {
+    case MaskMode::InPlace:
+      emitMask(*MI->getParent(), MI->getIterator(), MI->getDebugLoc(),
+               Plan.TargetReg, TII, TRI);
+      ++NumMaskedInPlace;
+      break;
+    case MaskMode::WithScratch:
+      emitScratchMask(*MI, Plan.TargetReg, TII, TRI);
+      ++NumMaskedWithScratch;
+      break;
+    case MaskMode::SpillScratch:
+      llvm_unreachable("SpillScratch not implemented yet");
+    }
   }
 
   for (auto *MI : RspLocations) {
