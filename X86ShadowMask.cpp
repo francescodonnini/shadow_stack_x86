@@ -3,6 +3,7 @@
 
 #include "MCTargetDesc/X86MCTargetDesc.h"
 #include "X86InstrInfo.h"
+#include "X86MachineFunctionInfo.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/LiveRegUnits.h"
@@ -31,8 +32,11 @@ STATISTIC(NumToMaskFlagsLiveNoScratch,
 STATISTIC(NumUnmaskable, "Stores that write memory but can't be masked");
 STATISTIC(NumMaskedInPlace, "Stores masked in place (btrq on the address reg)");
 STATISTIC(NumDeferred,
-          "Stores that need a mask, not masked yet (scratch or EFLAGS)");
+          "Stores that need a mask, not masked yet (no free scratch)");
 STATISTIC(NumRspMasked, "RSP writes masked");
+STATISTIC(
+    NumRspDeferred,
+    "RSP writes that need a mask, not masked yet (EFLAGS live, no scratch)");
 STATISTIC(NumRspBounded,
           "RSP writes: bounded (push/pop, add/sub/and imm, lea imm(%rsp))");
 STATISTIC(NumRspLeave, "RSP writes: leave");
@@ -41,6 +45,17 @@ STATISTIC(NumRspFlagsLive,
           "RSP writes: leave/unbounded with EFLAGS live afterwards");
 STATISTIC(NumMaskedWithScratch,
           "Stores masked via LEA + btrq using a free scratch register");
+STATISTIC(NumMaskedInPlaceFlags,
+          "Stores masked in place preserving live EFLAGS");
+STATISTIC(NumMaskedWithScratchFlags,
+          "Stores masked via LEA + scratch preserving live EFLAGS");
+STATISTIC(NumRspMaskedFlags, "RSP writes masked preserving live EFLAGS");
+STATISTIC(NumMaskedSpillScratch,
+          "Stores masked via LEA + spilled scratch register");
+STATISTIC(NumMaskedSpillScratchFlags,
+          "Stores masked via LEA + spilled scratch preserving live EFLAGS");
+STATISTIC(NumRspMaskedFlagsSpill,
+          "RSP writes masked preserving live EFLAGS with spilled scratch");
 
 char X86ShadowStackMaskPass::ID = 0;
 
@@ -259,9 +274,16 @@ enum class MaskMode { InPlace, WithScratch, SpillScratch };
 struct StoreMaskPlan {
   MachineInstr *MI;
   MaskMode Mode;
-  Register TargetReg; // BaseReg se InPlace, ScratchReg se WithScratch, NoReg se
-                      // SpillScratch
+  Register TargetReg; // BaseReg (InPlace), ScratchReg (WithScratch),
+                      // SpillReg (SpillScratch), NoReg se non mascherabile
   bool FlagsLive;
+};
+
+struct RspMaskPlan {
+  MachineInstr *MI;
+  Register ScratchReg; // usato solo se FlagsLive == true
+  bool FlagsLive;
+  bool SpillScratch; // true se ScratchReg è vivo e va salvato sullo stack
 };
 
 std::optional<unsigned> getMemOpIdx(const MachineInstr &MI) {
@@ -304,10 +326,25 @@ Register inPlaceReg(const MachineInstr &MI, StoreAddrKind K) {
 
 Register findScratch(const MachineInstr &MI, const LiveRegUnits &LiveBefore,
                      const MachineRegisterInfo &MRI,
-                     const TargetRegisterInfo *TRI) {
+                     const TargetRegisterInfo *TRI,
+                     Register Exclude = Register()) {
   for (auto R : ScratchCandidates) {
-    if (!MRI.isReserved(R) && !MI.readsRegister(R, TRI) &&
+    if (R != Exclude && !MRI.isReserved(R) && !MI.readsRegister(R, TRI) &&
         !MI.modifiesRegister(R, TRI) && LiveBefore.available(R)) {
+      return R;
+    }
+  }
+
+  return Register();
+}
+
+Register findSpillScratch(const MachineInstr &MI,
+                          const MachineRegisterInfo &MRI,
+                          const TargetRegisterInfo *TRI,
+                          Register Exclude = Register()) {
+  for (auto R : ScratchCandidates) {
+    if (R != Exclude && !MRI.isReserved(R) && !MI.readsRegister(R, TRI) &&
+        !MI.modifiesRegister(R, TRI)) {
       return R;
     }
   }
@@ -318,18 +355,20 @@ Register findScratch(const MachineInstr &MI, const LiveRegUnits &LiveBefore,
 StoreMaskPlan planStoreMask(MachineInstr &MI, StoreAddrKind Kind,
                             const LiveRegUnits &LiveBefore,
                             const MachineRegisterInfo &MRI,
-                            const TargetRegisterInfo *TRI) {
+                            const TargetRegisterInfo *TRI,
+                            Register RspScratch) {
   bool FlagsLive = !LiveBefore.available(X86::EFLAGS);
 
   if (Register BaseReg = inPlaceReg(MI, Kind)) {
     return {&MI, MaskMode::InPlace, BaseReg, FlagsLive};
   }
 
-  if (Register ScratchReg = findScratch(MI, LiveBefore, MRI, TRI)) {
+  if (Register ScratchReg = findScratch(MI, LiveBefore, MRI, TRI, RspScratch)) {
     return {&MI, MaskMode::WithScratch, ScratchReg, FlagsLive};
   }
 
-  return {&MI, MaskMode::SpillScratch, Register(), FlagsLive};
+  Register SpillReg = findSpillScratch(MI, MRI, TRI, RspScratch);
+  return {&MI, MaskMode::SpillScratch, SpillReg, FlagsLive};
 }
 
 struct Classifier {
@@ -577,11 +616,43 @@ void emitMask(MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
       ->addRegisterDead(X86::EFLAGS, TRI);
 }
 
+void emitRspAdjust(MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
+                   const DebugLoc &DL, int64_t Offset,
+                   const TargetInstrInfo *TII) {
+  BuildMI(MBB, I, DL, TII->get(X86::LEA64r), X86::RSP)
+      .addReg(X86::RSP)
+      .addImm(1)
+      .addReg(0)
+      .addImm(Offset)
+      .addReg(0);
+}
+
+// Preserva EFLAGS (e la red zone se attiva) attorno a btrq $63, Reg.
+// Richiede che RSP sia già confinato in user space
+void emitMaskPreservingFlags(MachineBasicBlock &MBB,
+                             MachineBasicBlock::iterator I, const DebugLoc &DL,
+                             Register Reg, bool UsesRedZone,
+                             const TargetInstrInfo *TII,
+                             const TargetRegisterInfo *TRI) {
+  assert(Reg != X86::RSP &&
+         "Cannot mask RSP directly between PUSHF64 and POPF64");
+  if (UsesRedZone) {
+    emitRspAdjust(MBB, I, DL, -128, TII);
+  }
+
+  BuildMI(MBB, I, DL, TII->get(X86::PUSHF64));
+  emitMask(MBB, I, DL, Reg, TII, TRI);
+  BuildMI(MBB, I, DL, TII->get(X86::POPF64));
+  if (UsesRedZone) {
+    emitRspAdjust(MBB, I, DL, 128, TII);
+  }
+}
+
 // Materializza l'indirizzo effettivo in Scratch con LEA64r, applica btrq $63
 // e riscrive l'operando di memoria di MI in [Scratch] (preservando eventuale
 // FS).
-void emitScratchMask(MachineInstr &MI, Register Scratch,
-                     const TargetInstrInfo *TII,
+void emitScratchMask(MachineInstr &MI, Register Scratch, bool FlagsLive,
+                     bool UsesRedZone, const TargetInstrInfo *TII,
                      const TargetRegisterInfo *TRI) {
   auto MemIdx = getMemOpIdx(MI);
   assert(MemIdx && "WithScratch requires a ModR/M memory operand");
@@ -597,10 +668,13 @@ void emitScratchMask(MachineInstr &MI, Register Scratch,
 
   // Rimuove isKill per non invalidare eventuali altri usi in MI (es. dato
   // sorgente)
-  if (BaseOp.isReg())
+  if (BaseOp.isReg()) {
     BaseOp.setIsKill(false);
-  if (IndexOp.isReg())
+  }
+
+  if (IndexOp.isReg()) {
     IndexOp.setIsKill(false);
+  }
 
   // LEA64r: 1 def + 5 operandi di memoria (segmento sempre NoReg)
   BuildMI(MBB, InsertPt, DL, TII->get(X86::LEA64r), Scratch)
@@ -610,7 +684,11 @@ void emitScratchMask(MachineInstr &MI, Register Scratch,
       .add(DispOp)
       .addReg(0);
 
-  emitMask(MBB, InsertPt, DL, Scratch, TII, TRI);
+  if (FlagsLive) {
+    emitMaskPreservingFlags(MBB, InsertPt, DL, Scratch, UsesRedZone, TII, TRI);
+  } else {
+    emitMask(MBB, InsertPt, DL, Scratch, TII, TRI);
+  }
 
   // Riscrive l'operando di memoria di MI in [Scratch] mantenendo AddrSegmentReg
   MI.getOperand(*MemIdx + X86::AddrBaseReg).ChangeToRegister(Scratch, false);
@@ -620,6 +698,23 @@ void emitScratchMask(MachineInstr &MI, Register Scratch,
   MI.getOperand(*MemIdx + X86::AddrDisp).ChangeToImmediate(0);
 }
 
+void emitRspMaskPreservingFlags(MachineInstr &MI, Register Scratch,
+                                bool UsesRedZone, const TargetInstrInfo *TII,
+                                const TargetRegisterInfo *TRI) {
+  auto &MBB = *MI.getParent();
+  auto BeforeMI = MI.getIterator();
+  auto AfterMI = std::next(BeforeMI);
+  const auto &DL = MI.getDebugLoc();
+  // Prima di MI: salva il vecchio RSP (sicuramente user space)
+  BuildMI(MBB, BeforeMI, DL, TII->get(X86::MOV64rr), Scratch).addReg(X86::RSP);
+  // Dopo MI: ripristina il vecchio RSP per pushfq/popfq senza alterare EFLAGS
+  BuildMI(MBB, AfterMI, DL, TII->get(X86::XCHG64rr), X86::RSP)
+      .addDef(Scratch)
+      .addReg(X86::RSP)
+      .addReg(Scratch);
+  emitMaskPreservingFlags(MBB, AfterMI, DL, Scratch, UsesRedZone, TII, TRI);
+  BuildMI(MBB, AfterMI, DL, TII->get(X86::MOV64rr), X86::RSP).addReg(Scratch);
+}
 void updateMaskStat(const StoreMaskPlan &Plan) {
   ++NumToMask;
   auto NoScratch = Plan.Mode == MaskMode::SpillScratch;
@@ -632,6 +727,126 @@ void updateMaskStat(const StoreMaskPlan &Plan) {
   if (Plan.FlagsLive && NoScratch) {
     ++NumToMaskFlagsLiveNoScratch;
   }
+}
+
+// Come emitScratchMask, ma salva e ripristina Scratch sullo stack attorno a MI.
+void emitSpillScratchMask(MachineInstr &MI, Register Scratch, bool FlagsLive,
+                          bool UsesRedZone, const TargetInstrInfo *TII,
+                          const TargetRegisterInfo *TRI) {
+  auto MemIdx = getMemOpIdx(MI);
+  assert(MemIdx && "SpillScratch requires a ModR/M memory operand");
+  assert(Scratch.isValid() && "SpillScratch requires a valid register");
+
+  auto &MBB = *MI.getParent();
+  auto BeforeMI = MI.getIterator();
+  auto AfterMI = std::next(BeforeMI);
+  const auto &DL = MI.getDebugLoc();
+
+  auto BaseOp = MI.getOperand(*MemIdx + X86::AddrBaseReg);
+  auto ScaleOp = MI.getOperand(*MemIdx + X86::AddrScaleAmt);
+  auto IndexOp = MI.getOperand(*MemIdx + X86::AddrIndexReg);
+  auto DispOp = MI.getOperand(*MemIdx + X86::AddrDisp);
+
+  bool BaseIsRsp = BaseOp.isReg() && BaseOp.getReg() == X86::RSP;
+  int64_t RspDelta = UsesRedZone ? 136 : 8;
+
+  if (BaseOp.isReg()) {
+    BaseOp.setIsKill(false);
+  }
+  if (IndexOp.isReg()) {
+    IndexOp.setIsKill(false);
+  }
+
+  if (UsesRedZone) {
+    emitRspAdjust(MBB, BeforeMI, DL, -128, TII);
+  }
+  BuildMI(MBB, BeforeMI, DL, TII->get(X86::PUSH64r)).addReg(Scratch);
+
+  BuildMI(MBB, BeforeMI, DL, TII->get(X86::LEA64r), Scratch)
+      .add(BaseOp)
+      .add(ScaleOp)
+      .add(IndexOp)
+      .add(DispOp)
+      .addReg(0);
+  if (BaseIsRsp) {
+    BuildMI(MBB, BeforeMI, DL, TII->get(X86::LEA64r), Scratch)
+        .addReg(Scratch)
+        .addImm(1)
+        .addReg(0)
+        .addImm(RspDelta)
+        .addReg(0);
+  }
+
+  // Red zone già superata sopra: passa UsesRedZone = false
+  if (FlagsLive) {
+    emitMaskPreservingFlags(MBB, BeforeMI, DL, Scratch, /*UsesRedZone=*/false,
+                            TII, TRI);
+  } else {
+    emitMask(MBB, BeforeMI, DL, Scratch, TII, TRI);
+  }
+
+  // Riscrive l'operando di memoria di MI in [Scratch] mantenendo AddrSegmentReg
+  MI.getOperand(*MemIdx + X86::AddrBaseReg).ChangeToRegister(Scratch, false);
+  MI.getOperand(*MemIdx + X86::AddrScaleAmt).ChangeToImmediate(1);
+  MI.getOperand(*MemIdx + X86::AddrIndexReg)
+      .ChangeToRegister(Register(), false);
+  MI.getOperand(*MemIdx + X86::AddrDisp).ChangeToImmediate(0);
+  assert(!MI.readsRegister(X86::RSP, TRI) &&
+         "SpillScratch store reads RSP as a non-address operand");
+
+  // POP64r e LEA64r non modificano EFLAGS
+  BuildMI(MBB, AfterMI, DL, TII->get(X86::POP64r), Scratch);
+  if (UsesRedZone) {
+    emitRspAdjust(MBB, AfterMI, DL, 128, TII);
+  }
+}
+
+// Maschera il nuovo RSP preservando EFLAGS quando tutti i GPR sono vivi.
+void emitRspMaskSpillScratch(MachineInstr &MI, Register Scratch,
+                             bool UsesRedZone, const TargetInstrInfo *TII,
+                             const TargetRegisterInfo *TRI) {
+  assert(Scratch.isValid() && "RspMaskSpillScratch requires a valid register");
+  auto &MBB = *MI.getParent();
+  auto BeforeMI = MI.getIterator();
+  auto AfterMI = std::next(BeforeMI);
+  const auto &DL = MI.getDebugLoc();
+  auto ReadsRsp = MI.readsRegister(X86::RSP, TRI);
+  int64_t RspDelta = UsesRedZone ? 136 : 8;
+  if (UsesRedZone) {
+    emitRspAdjust(MBB, BeforeMI, DL, -128, TII);
+  }
+
+  BuildMI(MBB, BeforeMI, DL, TII->get(X86::PUSH64r)).addReg(Scratch);
+  BuildMI(MBB, BeforeMI, DL, TII->get(X86::MOV64rr), Scratch).addReg(X86::RSP);
+  if (ReadsRsp) {
+    emitRspAdjust(MBB, BeforeMI, DL, RspDelta, TII);
+  }
+
+  // Dopo MI: ripristina il vecchio RSP sicuro per pushfq/popfq (no EFLAGS)
+  BuildMI(MBB, AfterMI, DL, TII->get(X86::XCHG64rr), X86::RSP)
+      .addDef(Scratch)
+      .addReg(X86::RSP)
+      .addReg(Scratch);
+
+  // Red zone già superata sopra: passa UsesRedZone = false
+  emitMaskPreservingFlags(MBB, AfterMI, DL, Scratch, /*UsesRedZone=*/false, TII,
+                          TRI);
+
+  // Scambia il nuovo RSP mascherato con il valore originale di Scratch in
+  // [rsp], poi installa il nuovo RSP mascherato da [rsp] senza toccare EFLAGS
+  BuildMI(MBB, AfterMI, DL, TII->get(X86::XCHG64rm), Scratch)
+      .addReg(Scratch)
+      .addReg(X86::RSP)
+      .addImm(1)
+      .addReg(0)
+      .addImm(0)
+      .addReg(0);
+  BuildMI(MBB, AfterMI, DL, TII->get(X86::MOV64rm), X86::RSP)
+      .addReg(X86::RSP)
+      .addImm(1)
+      .addReg(0)
+      .addImm(0)
+      .addReg(0);
 }
 
 void updateRspStat(RspUpdateKind K, bool FlagsLive) {
@@ -663,30 +878,59 @@ void updateStat(std::optional<StoreAddrKind> K) {
 }
 
 void emitMasks(ArrayRef<StoreMaskPlan> StorePlans,
-               ArrayRef<MachineInstr *> RspLocations,
+               ArrayRef<RspMaskPlan> RspLocations, bool UsesRedZone,
                const TargetInstrInfo *TII, const TargetRegisterInfo *TRI) {
   for (const auto &Plan : StorePlans) {
-    assert(!Plan.FlagsLive && "EFLAGS-live masking not implemented yet");
     auto *MI = Plan.MI;
     switch (Plan.Mode) {
     case MaskMode::InPlace:
-      emitMask(*MI->getParent(), MI->getIterator(), MI->getDebugLoc(),
-               Plan.TargetReg, TII, TRI);
-      ++NumMaskedInPlace;
+      if (Plan.FlagsLive) {
+        emitMaskPreservingFlags(*MI->getParent(), MI->getIterator(),
+                                MI->getDebugLoc(), Plan.TargetReg, UsesRedZone,
+                                TII, TRI);
+        ++NumMaskedInPlaceFlags;
+      } else {
+        emitMask(*MI->getParent(), MI->getIterator(), MI->getDebugLoc(),
+                 Plan.TargetReg, TII, TRI);
+        ++NumMaskedInPlace;
+      }
       break;
     case MaskMode::WithScratch:
-      emitScratchMask(*MI, Plan.TargetReg, TII, TRI);
-      ++NumMaskedWithScratch;
+      emitScratchMask(*MI, Plan.TargetReg, Plan.FlagsLive, UsesRedZone, TII,
+                      TRI);
+      if (Plan.FlagsLive) {
+        ++NumMaskedWithScratchFlags;
+      } else {
+        ++NumMaskedWithScratch;
+      }
       break;
     case MaskMode::SpillScratch:
-      llvm_unreachable("SpillScratch not implemented yet");
+      emitSpillScratchMask(*MI, Plan.TargetReg, Plan.FlagsLive, UsesRedZone,
+                           TII, TRI);
+      if (Plan.FlagsLive) {
+        ++NumMaskedSpillScratchFlags;
+      } else {
+        ++NumMaskedSpillScratch;
+      }
+      break;
     }
   }
 
-  for (auto *MI : RspLocations) {
-    emitMask(*MI->getParent(), std::next(MI->getIterator()), MI->getDebugLoc(),
-             X86::RSP, TII, TRI);
-    ++NumRspMasked;
+  for (const auto &Plan : RspLocations) {
+    auto *MI = Plan.MI;
+    if (Plan.FlagsLive) {
+      if (Plan.SpillScratch) {
+        emitRspMaskSpillScratch(*MI, Plan.ScratchReg, UsesRedZone, TII, TRI);
+        ++NumRspMaskedFlagsSpill;
+      } else {
+        emitRspMaskPreservingFlags(*MI, Plan.ScratchReg, UsesRedZone, TII, TRI);
+        ++NumRspMaskedFlags;
+      }
+    } else {
+      emitMask(*MI->getParent(), std::next(MI->getIterator()),
+               MI->getDebugLoc(), X86::RSP, TII, TRI);
+      ++NumRspMasked;
+    }
   }
 }
 
@@ -708,7 +952,7 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
                ST.getFrameLowering()->hasFP(MF)};
 
   SmallVector<StoreMaskPlan, 32> StoreLocations;
-  SmallVector<MachineInstr *, 8> RspLocations;
+  SmallVector<RspMaskPlan, 8> RspLocations;
   LiveRegUnits Units(*TRI);
   for (auto &MBB : MF) {
     Units.clear();
@@ -718,21 +962,33 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
         continue;
       }
 
+      Register RspScratch;
       if (auto K = C.classifyRspUpdate(MI)) {
         auto FlagsLive = !Units.available(X86::EFLAGS);
         updateRspStat(*K, FlagsLive);
-
         if (*K != RspUpdateKind::Bounded) {
-          // ATTENZIONE: Attualmente i blocchi di codice dove EFLAGS sono vivi
-          // non vengono coperti.
-          if (!FlagsLive) {
-            RspLocations.push_back(&MI);
+          auto Spill = false;
+          if (FlagsLive) {
+            RspScratch = findScratch(MI, Units, MRI, TRI);
+            if (!RspScratch.isValid()) {
+              RspScratch = findSpillScratch(MI, MRI, TRI);
+              Spill = RspScratch.isValid();
+            }
+          }
+
+          auto Masked = !FlagsLive || RspScratch.isValid();
+          if (Masked) {
+            RspLocations.push_back({&MI, RspScratch, FlagsLive, Spill});
+          } else {
+            ++NumRspDeferred;
           }
 
           LLVM_DEBUG(dbgs() << "  ["
                             << (*K == RspUpdateKind::Leave ? "RSP leave"
                                                            : "RSP unbounded")
-                            << (FlagsLive ? ", flags" : "") << "] ";
+                            << (FlagsLive ? ", flags" : "")
+                            << (Spill ? ", spill" : "")
+                            << (!Masked ? ", no-scratch" : ", masked") << "] ";
                      MI.print(dbgs()));
         }
       }
@@ -761,24 +1017,26 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
       }
 
       auto Kind = *KO;
-      auto Plan = planStoreMask(MI, Kind, Units, MRI, TRI);
+      auto Plan = planStoreMask(MI, Kind, Units, MRI, TRI, RspScratch);
       updateMaskStat(Plan);
-      auto Masked = Plan.Mode == MaskMode::InPlace && !Plan.FlagsLive;
+      auto Masked = Plan.TargetReg.isValid();
       if (Masked) {
         StoreLocations.push_back(Plan);
       } else {
         ++NumDeferred;
       }
 
-      LLVM_DEBUG(
-          dbgs() << "  [" << storeKindToStr(Kind)
-                 << (Plan.FlagsLive ? ", flags" : "")
-                 << (Plan.Mode == MaskMode::SpillScratch ? ", no-scratch" : "")
-                 << (Masked ? ", masked" : "") << "] ";
-          MI.print(dbgs()));
+      LLVM_DEBUG(dbgs() << "  [" << storeKindToStr(Kind)
+                        << (Plan.FlagsLive ? ", flags" : "")
+                        << (Plan.Mode == MaskMode::SpillScratch
+                                ? (Masked ? ", spill" : ", no-scratch")
+                                : "")
+                        << (Masked ? ", masked" : "") << "] ";
+                 MI.print(dbgs()));
     }
   }
 
-  emitMasks(StoreLocations, RspLocations, TII, TRI);
+  auto UsesRedZone = MF.getInfo<X86MachineFunctionInfo>()->getUsesRedZone();
+  emitMasks(StoreLocations, RspLocations, UsesRedZone, TII, TRI);
   return !StoreLocations.empty() || !RspLocations.empty();
 }
