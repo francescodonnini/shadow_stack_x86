@@ -32,7 +32,7 @@ STATISTIC(NumToMaskFlagsLiveNoScratch,
 STATISTIC(NumUnmaskable, "Stores that write memory but can't be masked");
 STATISTIC(NumMaskedInPlace, "Stores masked in place (btrq on the address reg)");
 STATISTIC(NumDeferred,
-          "Stores that need a mask, not masked yet (no free scratch)");
+          "Stores that need a mask, not masked yet (no scratch or RSP read)");
 STATISTIC(NumRspMasked, "RSP writes masked");
 STATISTIC(
     NumRspDeferred,
@@ -352,6 +352,22 @@ Register findSpillScratch(const MachineInstr &MI,
   return Register();
 }
 
+// MI legge RSP fuori dall'operando di memoria (es. come valore da scrivere)
+bool readsRspOutsideAddr(const MachineInstr &MI, unsigned MemIdx,
+                         const TargetRegisterInfo *TRI) {
+  for (unsigned I = 0, E = MI.getNumOperands(); I != E; ++I) {
+    if (I >= MemIdx && I < MemIdx + X86::AddrNumOperands) {
+      continue;
+    }
+    const auto &MO = MI.getOperand(I);
+    if (MO.isReg() && MO.readsReg() && MO.getReg() &&
+        TRI->regsOverlap(MO.getReg(), X86::RSP)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 StoreMaskPlan planStoreMask(MachineInstr &MI, StoreAddrKind Kind,
                             const LiveRegUnits &LiveBefore,
                             const MachineRegisterInfo &MRI,
@@ -367,7 +383,12 @@ StoreMaskPlan planStoreMask(MachineInstr &MI, StoreAddrKind Kind,
     return {&MI, MaskMode::WithScratch, ScratchReg, FlagsLive};
   }
 
-  Register SpillReg = findSpillScratch(MI, MRI, TRI, RspScratch);
+  auto MemIdx = getMemOpIdx(MI);
+  if (!MemIdx || readsRspOutsideAddr(MI, *MemIdx, TRI)) {
+    return {&MI, MaskMode::SpillScratch, Register(), FlagsLive};
+  }
+
+  auto SpillReg = findSpillScratch(MI, MRI, TRI, RspScratch);
   return {&MI, MaskMode::SpillScratch, SpillReg, FlagsLive};
 }
 
