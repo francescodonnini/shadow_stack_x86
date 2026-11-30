@@ -347,7 +347,7 @@ bool canUseAsScratch(MCPhysReg R, const MachineInstr &MI,
     return false;
   }
 
-  return !(usesHighByteReg(MI) && X86II::isX86_64ExtendedReg(R));
+  return !(X86II::isX86_64ExtendedReg(R) && usesHighByteReg(MI));
 }
 
 Register findScratch(const MachineInstr &MI, const LiveRegUnits &LiveBefore,
