@@ -627,13 +627,27 @@ void emitRspAdjust(MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
       .addReg(0);
 }
 
+void emitAddFsBase(MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
+                   const DebugLoc &DL, Register Reg, const TargetInstrInfo *TII,
+                   const TargetRegisterInfo *TRI) {
+  BuildMI(MBB, I, DL, TII->get(X86::ADD64rm), Reg)
+      .addReg(Reg)
+      .addReg(0)       // Base
+      .addImm(1)       // Scale
+      .addReg(0)       // Index
+      .addImm(0)       // Disp
+      .addReg(X86::FS) // Segment
+      ->addRegisterDead(X86::EFLAGS, TRI);
+}
+
 // Preserva EFLAGS (e la red zone se attiva) attorno a btrq $63, Reg.
 // Richiede che RSP sia già confinato in user space
 void emitMaskPreservingFlags(MachineBasicBlock &MBB,
                              MachineBasicBlock::iterator I, const DebugLoc &DL,
                              Register Reg, bool UsesRedZone,
                              const TargetInstrInfo *TII,
-                             const TargetRegisterInfo *TRI) {
+                             const TargetRegisterInfo *TRI,
+                             bool AddFsBase = false) {
   assert(Reg != X86::RSP &&
          "Cannot mask RSP directly between PUSHF64 and POPF64");
   if (UsesRedZone) {
@@ -646,6 +660,11 @@ void emitMaskPreservingFlags(MachineBasicBlock &MBB,
       MO.setIsUndef(true);
     }
   }
+
+  if (AddFsBase) {
+    emitAddFsBase(MBB, I, DL, Reg, TII, TRI);
+  }
+
   emitMask(MBB, I, DL, Reg, TII, TRI);
   BuildMI(MBB, I, DL, TII->get(X86::POPF64));
   if (UsesRedZone) {
@@ -654,8 +673,7 @@ void emitMaskPreservingFlags(MachineBasicBlock &MBB,
 }
 
 // Materializza l'indirizzo effettivo in Scratch con LEA64r, applica btrq $63
-// e riscrive l'operando di memoria di MI in [Scratch] (preservando eventuale
-// FS).
+// e riscrive l'operando di memoria di MI in [Scratch].
 void emitScratchMask(MachineInstr &MI, Register Scratch, bool FlagsLive,
                      bool UsesRedZone, const TargetInstrInfo *TII,
                      const TargetRegisterInfo *TRI) {
@@ -689,18 +707,28 @@ void emitScratchMask(MachineInstr &MI, Register Scratch, bool FlagsLive,
       .add(DispOp)
       .addReg(0);
 
+  auto &SegOp = MI.getOperand(*MemIdx + X86::AddrSegmentReg);
+  bool IsFsRel = SegOp.isReg() && SegOp.getReg() == X86::FS;
   if (FlagsLive) {
-    emitMaskPreservingFlags(MBB, InsertPt, DL, Scratch, UsesRedZone, TII, TRI);
+    emitMaskPreservingFlags(MBB, InsertPt, DL, Scratch, UsesRedZone, TII, TRI,
+                            IsFsRel);
   } else {
+    if (IsFsRel) {
+      emitAddFsBase(MBB, InsertPt, DL, Scratch, TII, TRI);
+    }
     emitMask(MBB, InsertPt, DL, Scratch, TII, TRI);
   }
 
-  // Riscrive l'operando di memoria di MI in [Scratch] mantenendo AddrSegmentReg
+  // Riscrive l'operando di memoria di MI in [Scratch] (rimuovendo FS se già
+  // sommato in Scratch)
   MI.getOperand(*MemIdx + X86::AddrBaseReg).ChangeToRegister(Scratch, false);
   MI.getOperand(*MemIdx + X86::AddrScaleAmt).ChangeToImmediate(1);
   MI.getOperand(*MemIdx + X86::AddrIndexReg)
       .ChangeToRegister(Register(), false);
   MI.getOperand(*MemIdx + X86::AddrDisp).ChangeToImmediate(0);
+  if (IsFsRel) {
+    SegOp.ChangeToRegister(Register(), false);
+  }
 }
 
 void emitRspMaskPreservingFlags(MachineInstr &MI, Register Scratch,
@@ -743,8 +771,8 @@ void emitSpillScratchMask(MachineInstr &MI, Register Scratch, bool FlagsLive,
   assert(Scratch.isValid() && "SpillScratch requires a valid register");
 
   auto &MBB = *MI.getParent();
-  auto BeforeMI = MI.getIterator();
-  auto AfterMI = std::next(BeforeMI);
+  auto InsertPt = MI.getIterator();
+  auto AfterMI = std::next(InsertPt);
   const auto &DL = MI.getDebugLoc();
 
   auto BaseOp = MI.getOperand(*MemIdx + X86::AddrBaseReg);
@@ -763,18 +791,18 @@ void emitSpillScratchMask(MachineInstr &MI, Register Scratch, bool FlagsLive,
   }
 
   if (UsesRedZone) {
-    emitRspAdjust(MBB, BeforeMI, DL, -128, TII);
+    emitRspAdjust(MBB, InsertPt, DL, -128, TII);
   }
-  BuildMI(MBB, BeforeMI, DL, TII->get(X86::PUSH64r)).addReg(Scratch);
+  BuildMI(MBB, InsertPt, DL, TII->get(X86::PUSH64r)).addReg(Scratch);
 
-  BuildMI(MBB, BeforeMI, DL, TII->get(X86::LEA64r), Scratch)
+  BuildMI(MBB, InsertPt, DL, TII->get(X86::LEA64r), Scratch)
       .add(BaseOp)
       .add(ScaleOp)
       .add(IndexOp)
       .add(DispOp)
       .addReg(0);
   if (BaseIsRsp) {
-    BuildMI(MBB, BeforeMI, DL, TII->get(X86::LEA64r), Scratch)
+    BuildMI(MBB, InsertPt, DL, TII->get(X86::LEA64r), Scratch)
         .addReg(Scratch)
         .addImm(1)
         .addReg(0)
@@ -783,19 +811,28 @@ void emitSpillScratchMask(MachineInstr &MI, Register Scratch, bool FlagsLive,
   }
 
   // Red zone già superata sopra: passa UsesRedZone = false
+  auto &SegOp = MI.getOperand(*MemIdx + X86::AddrSegmentReg);
+  bool IsFsRel = SegOp.isReg() && SegOp.getReg() == X86::FS;
   if (FlagsLive) {
-    emitMaskPreservingFlags(MBB, BeforeMI, DL, Scratch, /*UsesRedZone=*/false,
-                            TII, TRI);
+    emitMaskPreservingFlags(MBB, InsertPt, DL, Scratch, /*UsesRedZone=*/false,
+                            TII, TRI, IsFsRel);
   } else {
-    emitMask(MBB, BeforeMI, DL, Scratch, TII, TRI);
+    if (IsFsRel) {
+      emitAddFsBase(MBB, InsertPt, DL, Scratch, TII, TRI);
+    }
+    emitMask(MBB, InsertPt, DL, Scratch, TII, TRI);
   }
 
-  // Riscrive l'operando di memoria di MI in [Scratch] mantenendo AddrSegmentReg
+  // Riscrive l'operando di memoria di MI in [Scratch] (rimuovendo FS se già
+  // sommato in Scratch)
   MI.getOperand(*MemIdx + X86::AddrBaseReg).ChangeToRegister(Scratch, false);
   MI.getOperand(*MemIdx + X86::AddrScaleAmt).ChangeToImmediate(1);
   MI.getOperand(*MemIdx + X86::AddrIndexReg)
       .ChangeToRegister(Register(), false);
   MI.getOperand(*MemIdx + X86::AddrDisp).ChangeToImmediate(0);
+  if (IsFsRel) {
+    SegOp.ChangeToRegister(Register(), false);
+  }
   assert(!MI.readsRegister(X86::RSP, TRI) &&
          "SpillScratch store reads RSP as a non-address operand");
 
