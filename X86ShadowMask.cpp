@@ -324,13 +324,38 @@ Register inPlaceReg(const MachineInstr &MI, StoreAddrKind K) {
   }
 }
 
+// AH/BH/CH/DH non si possono codificare in un'istruzione con prefisso REX
+// (con REX quelle codifiche diventano SPL/BPL/SIL/DIL). Se MI ne usa uno,
+// l'operando di memoria riscritto non può contenere R8-R15, che richiedono REX
+bool usesHighByteReg(const MachineInstr &MI) {
+  return llvm::any_of(MI.operands(), [](const MachineOperand &MO) {
+    if (!MO.isReg()) {
+      return false;
+    }
+
+    auto R = MO.getReg();
+    return R == X86::AH || R == X86::BH || R == X86::CH || R == X86::DH;
+  });
+}
+
+// Registro utilizzabile come scratch per MI, indipendentemente dalla liveness
+bool canUseAsScratch(MCPhysReg R, const MachineInstr &MI,
+                     const MachineRegisterInfo &MRI,
+                     const TargetRegisterInfo *TRI, Register Exclude) {
+  if (R == Exclude || MRI.isReserved(R) || MI.readsRegister(R, TRI) ||
+      MI.modifiesRegister(R, TRI)) {
+    return false;
+  }
+
+  return !(usesHighByteReg(MI) && X86II::isX86_64ExtendedReg(R));
+}
+
 Register findScratch(const MachineInstr &MI, const LiveRegUnits &LiveBefore,
                      const MachineRegisterInfo &MRI,
                      const TargetRegisterInfo *TRI,
                      Register Exclude = Register()) {
   for (auto R : ScratchCandidates) {
-    if (R != Exclude && !MRI.isReserved(R) && !MI.readsRegister(R, TRI) &&
-        !MI.modifiesRegister(R, TRI) && LiveBefore.available(R)) {
+    if (canUseAsScratch(R, MI, MRI, TRI, Exclude) && LiveBefore.available(R)) {
       return R;
     }
   }
@@ -343,8 +368,7 @@ Register findSpillScratch(const MachineInstr &MI,
                           const TargetRegisterInfo *TRI,
                           Register Exclude = Register()) {
   for (auto R : ScratchCandidates) {
-    if (R != Exclude && !MRI.isReserved(R) && !MI.readsRegister(R, TRI) &&
-        !MI.modifiesRegister(R, TRI)) {
+    if (canUseAsScratch(R, MI, MRI, TRI, Exclude)) {
       return R;
     }
   }
