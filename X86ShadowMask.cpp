@@ -537,8 +537,8 @@ enum class MaskMode {
   ///                                 movq %rsp, (%r11)     ; scrive RSP - 8
   ///                                 popq %r11             ; RSP = RSP + 8
   ///
-  /// In quel caso la store resta senza maschera e viene contata in
-  /// NumDeferred (StoreMaskPlan::TargetReg nullo).
+  /// In quel caso la store resta senza maschera e planStoreMask restituisce
+  /// std::nullopt.
   SpillScratch
 };
 
@@ -559,8 +559,6 @@ struct StoreMaskPlan {
   ///   WithScratch   lo scratch, morto prima di MI, in cui si calcola
   ///                 l'indirizzo;
   ///   SpillScratch  lo scratch, vivo, salvato sullo stack attorno a MI.
-  /// Nullo se la store non può essere mascherata: in quel caso il piano non
-  /// viene eseguito e la store è contata in NumDeferred.
   Register TargetReg;
 
   /// EFLAGS è vivo prima di MI: btrq (e l'eventuale add %fs:0) va racchiuso
@@ -970,29 +968,60 @@ Classifier::classifyStoreAddr(const MachineInstr &MI) const {
   }
 
   if (Form == X86II::RawFrmMemOffs) {
-    return StoreAddrKind::Direct_Moffs;
+    // Operandi: offset (0) e segmento (1). Un offset costante con bit 63 a
+    // zero non raggiunge la metà alta, nemmeno sommato a fs_base (user);
+    // gs_base invece non è noto
+    if (MI.getNumOperands() < 2 || !MI.getOperand(1).isReg()) {
+      return std::nullopt;
+    }
+
+    if (MI.getOperand(1).getReg() == X86::GS) {
+      return StoreAddrKind::ModRM_GsRelative;
+    }
+
+    const auto &OffsOp = MI.getOperand(0);
+    if (OffsOp.isImm() && (static_cast<uint64_t>(OffsOp.getImm()) >> 63) == 0) {
+      return StoreAddrKind::Direct_Moffs;
+    }
+
+    return std::nullopt;
   }
 
-  if (Form == X86II::RawFrmDst || Form == X86II::RawFrmDstSrc ||
-      (Form == X86II::RawFrm && (TSFlags & X86II::REP))) {
+  if (Form == X86II::RawFrmDst || Form == X86II::RawFrmDstSrc) {
+    // stos/movs: la destinazione è l'operando esplicito dstidx (operando 0).
+    // Se manca un operando registro esplicito, fail-closed verso
+    // Implicit_String per non scambiare un implicit-def $edi con un indirizzo a
+    // 32 bit.
+    if (MI.getNumOperands() > 0 && MI.getOperand(0).isReg() &&
+        !MI.getOperand(0).isImplicit()) {
+      return GR64->contains(MI.getOperand(0).getReg())
+                 ? StoreAddrKind::Implicit_String
+                 : StoreAddrKind::ModRM_Addr32;
+    }
+
     return StoreAddrKind::Implicit_String;
+  }
+
+  if (Form == X86II::RawFrm && (TSFlags & X86II::REP)) {
+    // REP_STOS*/REP_MOVS*: nessun operando, RDI (_64) o EDI (_32) negli Uses
+    return Desc.hasImplicitUseOfPhysReg(X86::RDI)
+               ? StoreAddrKind::Implicit_String
+               : StoreAddrKind::ModRM_Addr32;
   }
 
   if (isNonStoreModRM(Opc)) {
     return StoreAddrKind::BarrierOrSideEffect;
   }
 
-  auto MemOpIdx = X86II::getMemoryOperandNo(TSFlags);
-  if (MemOpIdx >= 0) {
-    MemOpIdx += X86II::getOperandBias(Desc);
-    if (MemOpIdx + X86::AddrNumOperands >
-        static_cast<int>(MI.getNumOperands())) {
-      return std::nullopt;
+  if (X86II::getMemoryOperandNo(TSFlags) >= 0) {
+    auto MemOpIdx = getMemOpIdx(MI);
+    if (!MemOpIdx) {
+      return std::nullopt; // operandi mancanti: non classificabile
     }
 
-    const auto &BaseOp = MI.getOperand(MemOpIdx + X86::AddrBaseReg);
-    const auto &IndexOp = MI.getOperand(MemOpIdx + X86::AddrIndexReg);
-    const auto &SegOp = MI.getOperand(MemOpIdx + X86::AddrSegmentReg);
+    const auto &BaseOp = MI.getOperand(*MemOpIdx + X86::AddrBaseReg);
+    const auto &IndexOp = MI.getOperand(*MemOpIdx + X86::AddrIndexReg);
+    const auto &SegOp = MI.getOperand(*MemOpIdx + X86::AddrSegmentReg);
     auto BaseReg = BaseOp.isReg() ? BaseOp.getReg() : Register();
     auto IndexReg = IndexOp.isReg() ? IndexOp.getReg() : Register();
     auto SegReg = SegOp.isReg() ? SegOp.getReg() : Register();
@@ -1477,15 +1506,11 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
 
       auto KO = C.classifyStoreAddr(MI);
       updateStat(KO);
-      if (!KO || isUnmaskableStore(*KO)) {
-        ++NumUnmaskable;
-      }
       if (!KO || !storeAddrNeedsMask(*KO)) {
         continue;
       }
 
-      auto Kind = *KO;
-      auto Plan = planStoreMask(MI, Kind, Units, MRI, TRI, RspScratch);
+      auto Plan = planStoreMask(MI, *KO, Units, MRI, TRI, RspScratch);
       updateMaskStat(Plan, !Units.available(X86::EFLAGS));
       if (Plan) {
         StoreLocations.push_back(*Plan);
