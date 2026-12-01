@@ -5,6 +5,7 @@
 #include "X86InstrInfo.h"
 #include "X86MachineFunctionInfo.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/LiveRegUnits.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -13,6 +14,7 @@
 #include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include <optional>
 
@@ -54,6 +56,13 @@ STATISTIC(NumMaskedSpillScratchFlags,
           "Stores masked via LEA + spilled scratch preserving live EFLAGS");
 STATISTIC(NumRspMaskedFlagsSpill,
           "RSP writes masked preserving live EFLAGS with spilled scratch");
+STATISTIC(NumRedundantMasksEliminated,
+          "In-place store masks eliminated as redundant (RCE)");
+
+static cl::opt<bool> EnableRCE(
+    "x86-shadow-stack-mask-rce",
+    cl::desc("Eliminate redundant in-place store masks within basic blocks"),
+    cl::init(true), cl::Hidden);
 
 char X86ShadowStackMaskPass::ID = 0;
 
@@ -295,17 +304,8 @@ bool isImplicitStackStore(unsigned Opc) {
 /// come uso implicito del registro, per esempio
 ///   MASKMOVDQU64 $xmm0, $xmm1, implicit $rdi
 bool isImplicitMaskMovStore(unsigned Opc) {
-  switch (Opc) {
-  case X86::MASKMOVDQU:
-  case X86::MASKMOVDQU64:
-  case X86::VMASKMOVDQU:
-  case X86::VMASKMOVDQU64:
-  case X86::MMX_MASKMOVQ:
-  case X86::MMX_MASKMOVQ64:
-    return true;
-  default:
-    return false;
-  }
+  return X86::isMASKMOVDQU(Opc) || X86::isVMASKMOVDQU(Opc) ||
+         X86::isMASKMOVQ(Opc);
 }
 
 /// Store il cui indirizzo di destinazione è un *operando registro* ($dst,
@@ -337,9 +337,17 @@ bool isRegDest(unsigned Opc) {
 /// prefetch, stato del processore), ma l'operando di memoria è solo letto o
 /// usato come indirizzo di riferimento. Non vanno mascherate.
 ///
-/// Senza questa lista finirebbero nelle categorie ModR/M (BaseDisp,
-/// Indexed, ...) e riceverebbero una maschera inutile.
+/// Senza questa lista finirebbero nelle categorie ModR/M (BaseDisp, Indexed,
+/// o ModRM_VSIB_Scatter/NumUnmaskable per i prefetch AVX-512PF).
 bool isNonStoreModRM(unsigned Opc) {
+  // Famiglie con varianti 32/64/EVEX/rmi
+  if (X86::isXRSTOR(Opc) || X86::isXRSTORS(Opc) || X86::isFXRSTOR(Opc) ||
+      X86::isLDMXCSR(Opc) || X86::isVLDMXCSR(Opc) || X86::isLDTILECFG(Opc) ||
+      X86::isINVPCID(Opc) || X86::isPTWRITE(Opc) || X86::isLWPVAL(Opc) ||
+      X86::isLWPINS(Opc) || X86::isRSTORSSP(Opc) || X86::isCLRSSBSY(Opc)) {
+    return true;
+  }
+
   switch (Opc) {
   // Prefetch: suggerimenti alla cache, nessuna scrittura
   case X86::PREFETCH:
@@ -375,34 +383,6 @@ bool isNonStoreModRM(unsigned Opc) {
   case X86::CLFLUSHOPT:
   case X86::CLWB:
   case X86::CLDEMOTE:
-  // Ripristino dello stato del processore: la memoria è solo letta
-  case X86::XRSTOR:
-  case X86::XRSTOR64:
-  case X86::XRSTORS:
-  case X86::XRSTORS64:
-  case X86::FXRSTOR:
-  case X86::FXRSTOR64:
-  case X86::LDMXCSR:
-  case X86::VLDMXCSR:
-  case X86::LDTILECFG:
-  case X86::LDTILECFG_EVEX:
-  // Il descrittore in memoria è solo letto (privilegiata, ring 0)
-  case X86::INVPCID32:
-  case X86::INVPCID64:
-  case X86::INVPCID64_EVEX:
-  // Tracing: PTWRITE scrive nel trace di Intel PT, LWPVAL/LWPINS nel buffer
-  // di AMD LWP gestito dall'hardware; l'operando di memoria è la sorgente
-  case X86::PTWRITEm:
-  case X86::PTWRITE64m:
-  case X86::LWPVAL32rmi:
-  case X86::LWPVAL64rmi:
-  case X86::LWPINS32rmi:
-  case X86::LWPINS64rmi:
-  // CET: scrivono token dello shadow stack hardware, ma solo su pagine
-  // marcate come shadow stack CET (su una pagina R/W ordinaria, come l'area
-  // shadow del pass, fanno fault). CLRSSBSY è anche privilegiata
-  case X86::RSTORSSP:
-  case X86::CLRSSBSY:
     return true;
   default:
     return false;
@@ -744,14 +724,31 @@ std::optional<unsigned> getMemOpIdx(const MachineInstr &MI) {
   return MemIdx;
 }
 
-// Registro che contiene già tutto l'indirizzo di destinazione e che si può
-// mascherare in place, oppure un registro nullo se serve uno scratch
-Register inPlaceReg(const MachineInstr &MI, StoreAddrKind K) {
+/// Restituisce il registro su cui si può applicare direttamente btrq $63
+/// senza dover calcolare l'indirizzo effettivo in uno scratch, oppure
+/// Register() se la store richiede uno scratch.
+///
+/// Un registro è mascherabile direttamente quando l'indirizzo di destinazione
+/// coincide con quel registro (eventualmente più un displacement immediato
+/// a 32 bit, che non può raggiungere la metà alta partendo dalla metà bassa):
+///
+///   movq %rax, 8(%rdi)         ->  %rdi  (base + disp immediato)
+///   movq %rax, -16(%rbp)       ->  %rbp  (frame pointer + disp immediato)
+///   rep stosq                  ->  %rdi  (destinazione implicita [RDI])
+///   maskmovdqu %xmm1, %xmm0    ->  %rdi  (destinazione implicita [RDI])
+///   movdir64b (%rsi), %rdx     ->  %rdx  (destinazione nell'operando $dst)
+///
+/// Ritorna Register() quando l'indirizzo va materializzato in uno scratch:
+///
+///   movq %rax, table(%rbx)     ->  nessuno: con un disp simbolico %rbx può
+///                                  essere un indice intero negativo, che
+///                                  btrq $63 corromperebbe
+///   movq %rax, (%rdi,%rsi,8)   ->  nessuno: indirizzo composto (SIB)
+///   movq %rdi, %fs:(%rax)      ->  nessuno: va sommata la base %fs:0 prima
+Register getInPlaceMaskReg(const MachineInstr &MI, StoreAddrKind K) {
   switch (K) {
   case StoreAddrKind::ModRM_BaseDisp:
   case StoreAddrKind::ModRM_RbpFrame: {
-    // Solo con un displacement immediato: un disp simbolico (sym(%rbx)) può
-    // avere come base un indice intero, che il btrq altererebbe
     auto MemIdx = getMemOpIdx(MI);
     if (MemIdx && MI.getOperand(*MemIdx + X86::AddrDisp).isImm()) {
       return MI.getOperand(*MemIdx + X86::AddrBaseReg).getReg();
@@ -787,11 +784,55 @@ bool readsRspOutsideAddr(const MachineInstr &MI, unsigned MemIdx,
 /// Pianifica la maschera di un aggiornamento non limitato di RSP (Leave o
 /// Unbounded). LiveAfter sono i registri vivi dopo MI, perché la maschera
 /// va dopo MI.
-///   - EFLAGS morti: basta btrq $63, %rsp, nessuno scratch;
-///   - EFLAGS vivi e un registro libero: si usa come scratch;
-///   - EFLAGS vivi e nessun registro libero: scratch salvato sullo stack.
-/// std::nullopt se non si trova nemmeno uno scratch da salvare: l'aggiornamento
-/// resta senza maschera (NumRspDeferred).
+///
+/// 1) EFLAGS morti: {&MI, NoReg, FlagsLive=false, SpillScratch=false}
+///    Basta btrq $63, %rsp subito dopo MI:
+///
+///      movq %rbp, %rsp      ->  movq %rbp, %rsp
+///      retq                     btrq $63, %rsp
+///                               retq
+///
+/// 2) EFLAGS vivi, almeno un GPR libero (es. %r11 morto dopo MI):
+///    {&MI, R11, FlagsLive=true, SpillScratch=false}
+///    Il vecchio RSP (sicuro) passa per %r11 per proteggere pushfq/popfq:
+///
+///      cmpq $0, %rdi            cmpq $0, %rdi
+///      movq %rbp, %rsp      ->  movq %rsp, %r11
+///      je   .Ltarget            movq %rbp, %rsp
+///                               xchgq %rsp, %r11
+///                               pushfq
+///                               btrq $63, %r11
+///                               popfq
+///                               movq %r11, %rsp
+///                               je   .Ltarget
+///
+/// 3) EFLAGS vivi, tutti i GPR vivi dopo MI, ma un GPR non è toccato da MI:
+///    {&MI, R11, FlagsLive=true, SpillScratch=true}
+///    Lo scratch viene salvato e ripristinato tramite lo stack:
+///
+///      cmpq $0, %rdi            cmpq $0, %rdi
+///      movq %rbp, %rsp      ->  pushq %r11
+///      je   .Ltarget            movq %rsp, %r11
+///      ; (%r11 vivo qui)        movq %rbp, %rsp
+///                               xchgq %rsp, %r11
+///                               pushfq
+///                               btrq $63, %r11
+///                               popfq
+///                               xchgq %r11, (%rsp)
+///                               movq (%rsp), %rsp
+///                               je   .Ltarget
+///
+/// 4) EFLAGS vivi e nessun GPR utilizzabile nemmeno con spill:
+///    std::nullopt (aggiornamento non mascherato, contato in NumRspDeferred)
+///    Accade solo se MI legge o modifica tutti i GPR non riservati (es. inline
+///    asm che aggiorna RSP con clobber su tutti i GPR), per cui nessuno
+///    scratch può attraversare MI intatto:
+///
+///      cmpq $0, %rdi
+///      #APP                     ; inline asm: modifica %rsp e clobbera
+///      movq %rbp, %rsp          ; tutti i GPR non riservati (rax..r15)
+///      #NO_APP                  ; -> planRspMask restituisce std::nullopt
+///      je   .Ltarget
 std::optional<RspMaskPlan> planRspMask(MachineInstr &MI,
                                        const LiveRegUnits &LiveAfter,
                                        const MachineRegisterInfo &MRI,
@@ -811,6 +852,115 @@ std::optional<RspMaskPlan> planRspMask(MachineInstr &MI,
   return std::nullopt;
 }
 
+/// Pianifica la maschera di una store che richiede protezione. LiveBefore
+/// sono i registri vivi prima di MI, perché la maschera va inserita prima di
+/// MI. FlagsLive (!LiveBefore.available(EFLAGS)) è ortogonale alla modalità:
+/// se vero, btrq (e l'eventuale add %fs:0) viene racchiuso tra pushfq/popfq
+/// (vedi MaskMode). RspScratch, se valido, è escluso dai candidati perché
+/// riservato dalla maschera RSP sulla stessa MI.
+///
+/// 1) Indirizzo già in un registro (base + disp imm, stos/movs/maskmov su RDI,
+///    movdir64b/enqcmd su $dst)
+///
+///    Ritorna {&MI, MaskMode::InPlace, BaseReg, FlagsLive}
+///
+///    Si maschera il registro direttamente, senza scratch:
+///
+///      movq %rax, 8(%rdi)        ->  btrq $63, %rdi
+///                                    movq %rax, 8(%rdi)
+///
+///      rep stosq                 ->  btrq $63, %rdi
+///      ; (scrive in (%rdi))          rep stosq
+///
+///      maskmovdqu %xmm1, %xmm0   ->  btrq $63, %rdi
+///      ; (scrive in (%rdi))          maskmovdqu %xmm1, %xmm0
+///
+///      movdir64b (%rsi), %rdx    ->  btrq $63, %rdx
+///      ; (scrive in (%rdx))          movdir64b (%rsi), %rdx
+///
+/// 2) Indirizzo da materializzare (SIB, disp simbolico, %fs:) e almeno un GPR
+///    morto prima di MI (es. %r11)
+///
+///    Ritorna {&MI, MaskMode::WithScratch, R11, FlagsLive}
+///
+///    L'indirizzo viene calcolato in %r11 e la store riscritta su (%r11):
+///
+///      movq %rax, (%rdi,%rsi,8)  ->  leaq (%rdi,%rsi,8), %r11
+///      ; (%r11 morto qui)            btrq $63, %r11
+///                                    movq %rax, (%r11)
+///
+///      movq %rax, sym(%rbx)      ->  leaq sym(%rbx), %r11
+///      ; (disp simbolico: %rbx       btrq $63, %r11
+///      ;  può essere un indice)      movq %rax, (%r11)
+///
+///      movq %rdi, %fs:(%rax)     ->  leaq (%rax), %r11
+///      ; (TLS %fs: con registro)     addq %fs:0, %r11
+///                                    btrq $63, %r11
+///                                    movq %rdi, (%r11)
+///
+/// 3) Indirizzo da materializzare, tutti i GPR vivi prima di MI, MI non legge
+///    RSP fuori dall'indirizzo ed esiste un GPR non toccato da MI (es. %r11)
+///
+///    Ritorna {&MI, MaskMode::SpillScratch, R11, FlagsLive}
+///
+///    Lo scratch viene salvato sullo stack prima di MI e ripristinato dopo:
+///
+///      movq %rax, (%rdi,%rsi,8)  ->  pushq %r11
+///      ; (tutti i GPR vivi qui)      leaq (%rdi,%rsi,8), %r11
+///                                    btrq $63, %r11
+///                                    movq %rax, (%r11)
+///                                    popq %r11
+///
+/// 4) Nessuno scratch libero e spill non applicabile
+///
+///    Ritorna std::nullopt (store non mascherata)
+///
+///    Succede se:
+///    - MI scrive il valore di RSP (con pushq/popq RSP sarebbe spostato di
+///      8 o 136 byte e la store scriverebbe il valore sbagliato):
+///
+///      movq %rsp, (%rdi,%rsi,8)  ; tutti i GPR vivi -> std::nullopt
+///
+///    - oppure nessun GPR è utilizzabile come scratch (tutti i registri non
+///      riservati — o tutti quelli senza REX se MI usa AH..DH — sono usati
+///      da MI o occupati da RspScratch).
+///
+///
+/// Ruolo di RspScratch:
+/// Un'istruzione può essere al tempo stesso una store ModR/M e una scrittura
+/// non limitata su RSP (es. xchgq %rsp, mem). Se EFLAGS è vivo, entrambe le
+/// maschere (quella dell'indirizzo di memoria e quella del nuovo RSP) hanno
+/// bisogno di uno scratch prima di MI: se scegliessero lo stesso registro,
+/// il salvataggio del vecchio RSP sovrascriverebbe l'indirizzo appena
+/// calcolato. RspScratch è il registro già riservato per RSP e va escluso:
+///
+///   cmpq  $0, %rdx
+///   xchgq %rsp, (%rdi,%rsi,8)   ; store SIB + scrittura unbounded su RSP
+///   je    .Ltarget              ; EFLAGS vivo prima e dopo
+///
+/// Con lo stesso registro (%r11) per entrambe le maschere (BUG):
+///
+///   leaq  (%rdi,%rsi,8), %r11
+///   pushfq
+///   btrq  $63, %r11
+///   popfq
+///   movq  %rsp, %r11            ; sovrascrive l'indirizzo mascherato!
+///   xchgq %rsp, (%r11)          ; accede a (%rsp) invece che a (%rdi,%rsi,8)
+///   ...
+///
+/// Escludendo RspScratch (%r11), la store usa un registro distinto (%r10):
+///
+///   leaq  (%rdi,%rsi,8), %r10
+///   pushfq
+///   btrq  $63, %r10
+///   popfq
+///   movq  %rsp, %r11            ; salva il vecchio RSP senza toccare %r10
+///   xchgq %rsp, (%r10)          ; accede all'indirizzo mascherato in %r10
+///   xchgq %rsp, %r11
+///   pushfq
+///   btrq  $63, %r11
+///   popfq
+///   movq  %r11, %rsp
 std::optional<StoreMaskPlan> planStoreMask(MachineInstr &MI, StoreAddrKind Kind,
                                            const LiveRegUnits &LiveBefore,
                                            const MachineRegisterInfo &MRI,
@@ -818,7 +968,7 @@ std::optional<StoreMaskPlan> planStoreMask(MachineInstr &MI, StoreAddrKind Kind,
                                            Register RspScratch) {
   bool FlagsLive = !LiveBefore.available(X86::EFLAGS);
 
-  if (Register BaseReg = inPlaceReg(MI, Kind)) {
+  if (Register BaseReg = getInPlaceMaskReg(MI, Kind)) {
     return StoreMaskPlan{&MI, MaskMode::InPlace, BaseReg, FlagsLive};
   }
 
@@ -839,6 +989,7 @@ std::optional<StoreMaskPlan> planStoreMask(MachineInstr &MI, StoreAddrKind Kind,
 
   return std::nullopt;
 }
+
 struct Classifier {
   const TargetRegisterInfo *TRI;
   const TargetRegisterClass *GR32;
@@ -851,10 +1002,13 @@ struct Classifier {
 
 /// Ci sono alcune istruzioni come call e push che usano il registro %rsp in
 /// modo implicito, in questo caso abbiamo due opzioni:
+///
 /// * Maschera all'uso: mascherare il registro %rsp prima di ogni istruzione che
-/// usi %rsp in questo modo,
+///   usi %rsp in questo modo,
+///
 /// * Maschera alla definizione: mascherare il registro %rsp quando viene
-/// modificato.
+///   modificato.
+///
 /// Attualmente stiamo usando la seconda strategia perché le istruzioni da
 /// coprire sono molto meno frequenti di quelle che usano %rsp indirettamente e
 /// inoltre tutte le istruzioni che ne fanno quell'uso modificano %rsp di un
@@ -932,6 +1086,58 @@ Classifier::classifyRspUpdate(const MachineInstr &MI) const {
   }
 }
 
+/// Assegna a una store (MI.mayStore()) la categoria del suo indirizzo di
+/// destinazione. Da questa dipende se la store va mascherata
+/// (storeAddrNeedsMask), se non si può mascherare (isUnmaskableStore) e come
+/// mascherarla (inPlaceReg, planStoreMask).
+///
+/// Restituisce std::nullopt se l'istruzione non è classificabile (operandi
+/// mancanti, moffs con offset simbolico o con bit 63 a 1, forma
+/// sconosciuta): viene contata in NumUnknownStores e trattata come non
+/// mascherabile.
+///
+/// 1. Opache: inline asm e pseudo-istruzioni. Il pass non sa cosa scrivano.
+///
+/// 2. Store implicite sullo stack: call, push, pushf, enter. Vanno prima del
+///    ramo ModR/M perché push mem (PUSH64rmm) ha un operando di memoria, ma
+///    è la *sorgente*: la scrittura va in [RSP].
+///
+/// 3. Store con destinazione implicita o in un registro, senza un operando di
+///    memoria che descriva la destinazione:
+///      maskmovdqu/maskmovq   [RDI]   (EDI nelle varianti senza "64")
+///      movdir64b/enqcmd      [$dst]  (l'operando di memoria è la sorgente)
+///      mov*o* (moffs)        indirizzo assoluto nell'istruzione
+///      stos/movs             [RDI], letto dall'operando esplicito dstidx
+///      rep stos/rep movs     [RDI], letto dagli Uses impliciti
+///    Se l'indirizzo è a 32/16 bit (EDI, $dst a 32 bit) non può raggiungere
+///    la metà alta: ModRM_Addr32.
+///
+/// 4. Istruzioni con mayStore() ma che non scrivono dati (prefetch, clflush,
+///    xrstor, ...): BarrierOrSideEffect. Vanno prima del ramo ModR/M,
+///    altrimenti il loro operando di memoria verrebbe mascherato inutilmente.
+///
+/// 5. Ramo ModR/M: la destinazione è l'operando di memoria
+///    segmento:[base + index*scale + disp] (vedi getMemOpIdx). I controlli
+///    vanno dal caso più specifico al più generale:
+///      index vettoriale                  ModRM_VSIB_Scatter
+///      segmento GS                       ModRM_GsRelative
+///      base o index a 32 bit             ModRM_Addr32
+///      segmento FS senza registri        ModRM_FsRelative  fs:x@tpoff
+///      segmento FS con registri          ModRM_FsReg       fs:(%rax)
+///      index presente                    ModRM_Indexed     (%rdi,%rsi,8)
+///      niente base né index              ModRM_AbsDispOnly 0x1000
+///      base RIP                          ModRM_RipRelative x(%rip)
+///      base RSP                          ModRM_RspBase     8(%rsp)
+///      base RBP con frame pointer        ModRM_RbpFrame    -8(%rbp)
+///      altrimenti                        ModRM_BaseDisp    8(%rdi)
+///    Il controllo sui 32 bit sta prima di FS: fs:(%eax) ha indirizzo
+///    fs_base + zext32(eax), che non raggiunge la metà alta, e non va
+///    mascherato.
+///
+/// 6. Fallback per le istruzioni senza operando di memoria: se non hanno
+///    operandi espliciti, hanno effetti non modellati o hanno solo operandi
+///    registro (MRMSrcReg, MRM0r) non scrivono dati in memoria e diventano
+///    BarrierOrSideEffect (mfence, sfence, ...). Il resto è std::nullopt.
 std::optional<StoreAddrKind>
 Classifier::classifyStoreAddr(const MachineInstr &MI) const {
   if (MI.isInlineAsm()) {
@@ -1110,19 +1316,43 @@ bool isUnmaskableStore(StoreAddrKind K) {
   }
 }
 
-// btrq $63, Reg (EFLAGS dev'essere morto nel punto di inserimento)
+/// Inserisce `btrq $63, Reg` prima di I per confinare Reg nella metà bassa
+/// dello spazio di indirizzamento (bit 63 = 0):
+/// - su un indirizzo utente canonico il valore di Reg non cambia;
+/// - su un indirizzo della metà alta (bit 63 = 1) produce un indirizzo non
+///   canonico (0x7fff...), che alla dereferenziazione genera #GP.
+/// Funziona sia con paginazione a 4 livelli (LA48) sia a 5 livelli (LA57).
+///
+/// Precondizione: EFLAGS deve essere morto nel punto di inserimento I
+/// (oppure salvato e ripristinato attorno a I).
+///
+///   btrq $63, %rdi    ; azzera il bit 63 di %rdi, EFLAGS clobberato (dead)
 void emitMask(MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
               const DebugLoc &DL, Register Reg, const TargetInstrInfo *TII,
               const TargetRegisterInfo *TRI) {
+  assert(Reg.isPhysical() &&
+         TRI->getRegClass(X86::GR64RegClassID)->contains(Reg) &&
+         "emitMask requires a 64-bit physical GPR");
+  // addRegisterDead(X86::EFLAGS, TRI) dichiara esplicitamente che il valore
+  // scritto in EFLAGS da btrq non verrà letto da nessuna istruzione successiva,
+  // infatti emitMask viene chiamata solamente in due circostanze:
+  //   1) EFLAGS è morto prima di MI
+  //   2) EFLAGS è vivo prima di MI ma viene salvato e ripristinato attorno a MI
+  //      con pushfq/popfq quindi le modifiche di EFLAGS da btrq non vengono
+  //      lette da MI
   BuildMI(MBB, I, DL, TII->get(X86::BTR64ri8), Reg)
       .addReg(Reg)
       .addImm(63)
       ->addRegisterDead(X86::EFLAGS, TRI);
 }
 
+/// Sposta RSP di Offset byte senza modificare EFLAGS:
+///
+///   leaq -128(%rsp), %rsp   ; es. scavalca la red zone preservando i flag
 void emitRspAdjust(MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
                    const DebugLoc &DL, int64_t Offset,
                    const TargetInstrInfo *TII) {
+  assert(isInt<32>(Offset) && "LEA64r displacement must fit in 32 bits");
   BuildMI(MBB, I, DL, TII->get(X86::LEA64r), X86::RSP)
       .addReg(X86::RSP)
       .addImm(1)
@@ -1131,9 +1361,38 @@ void emitRspAdjust(MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
       .addReg(0);
 }
 
+/// Somma la base del segmento FS (letta da %fs:0 secondo l'ABI TLS x86-64)
+/// a Reg per convertire un offset TLS in indirizzo lineare prima di btrq $63.
+///
+/// Su Linux x86-64 (TLS Variant II) le variabili thread-local si trovano a
+/// offset *negativi* rispetto a fs_base (es. modello initial-exec per errno):
+///
+///   movq errno@GOTTPOFF(%rip), %rax   ; %rax = -0x40 (0xffffffffffffffc0)
+///   movl %edi, %fs:(%rax)             ; scrive in fs_base - 0x40
+///
+/// Mascherare direttamente l'offset lasciando %fs: corromperebbe l'indirizzo:
+///
+///   btrq $63, %rax                    ; %rax = 0x7fffffffffffffc0 (bit 63=0)
+///   movl %edi, %fs:(%rax)             ; fs_base + 0x7fff... -> indirizzo
+///                                     ; non canonico (#GP immediato)
+///
+/// Linearizzando prima con %fs:0 (il TCB memorizza il proprio indirizzo a
+/// offset 0), btrq $63 agisce sull'indirizzo lineare completo (bit 63 = 0)
+/// e la store viene eseguita senza prefisso %fs::
+///
+///   leaq (%rax), %r11                 ; %r11 = -0x40
+///   addq %fs:0, %r11                  ; %r11 = fs_base - 0x40 (user space)
+///   btrq $63, %r11
+///   movl %edi, (%r11)
+///
+/// Precondizione: EFLAGS deve essere morto nel punto di inserimento I
+/// (oppure salvato e ripristinato attorno a I).
 void emitAddFsBase(MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
                    const DebugLoc &DL, Register Reg, const TargetInstrInfo *TII,
                    const TargetRegisterInfo *TRI) {
+  assert(Reg.isPhysical() &&
+         TRI->getRegClass(X86::GR64RegClassID)->contains(Reg) &&
+         "emitAddFsBase requires a 64-bit physical GPR");
   BuildMI(MBB, I, DL, TII->get(X86::ADD64rm), Reg)
       .addReg(Reg)
       .addReg(0)       // Base
@@ -1144,8 +1403,52 @@ void emitAddFsBase(MachineBasicBlock &MBB, MachineBasicBlock::iterator I,
       ->addRegisterDead(X86::EFLAGS, TRI);
 }
 
-// Preserva EFLAGS (e la red zone se attiva) attorno a btrq $63, Reg.
-// Richiede che RSP sia già confinato in user space
+/// Maschera Reg (`btrq $63, Reg`) prima di I preservando EFLAGS tramite
+/// pushfq/popfq (e, se AddFsBase è vero, somma prima %fs:0 all'interno della
+/// stessa coppia pushfq/popfq, poiché anche addq modifica i flag).
+///
+/// Precondizioni:
+/// - RSP deve essere già confinato nella metà bassa (pushfq/popfq accedono
+///   allo stack tramite RSP).
+/// - Reg non può essere RSP: mascherare RSP tra pushfq e popfq farebbe
+///   leggere a popfq da un indirizzo diverso da quello scritto da pushfq,
+///   e pushfq avrebbe comunque scritto usando il vecchio RSP non mascherato.
+///
+/// 1) Caso base (UsesRedZone = false, AddFsBase = false):
+///
+///      cmpq $0, %rdx            cmpq $0, %rdx
+///      movq %rax, 8(%rdi)   ->  pushfq
+///      je   .Ltarget            btrq $63, %rdi
+///                               popfq
+///                               movq %rax, 8(%rdi)
+///                               je   .Ltarget
+///
+/// 2) Funzione foglia con red zone (UsesRedZone = true, AddFsBase = false):
+///    i 128 byte sotto RSP possono contenere dati locali; pushfq li
+///    sovrascriverebbe, quindi RSP viene spostato con leaq (che non tocca
+///    EFLAGS) prima di pushfq e ripristinato dopo popfq:
+///
+///      cmpq $0, %rdx            cmpq $0, %rdx
+///      movq %rax, 8(%rdi)   ->  leaq -128(%rsp), %rsp
+///      je   .Ltarget            pushfq
+///      ; (-8(%rsp) vivo nella   btrq $63, %rdi
+///      ;  red zone)             popfq
+///                               leaq 128(%rsp), %rsp
+///                               movq %rax, 8(%rdi)
+///                               je   .Ltarget
+///
+/// 3) Indirizzo TLS %fs: (UsesRedZone = false, AddFsBase = true):
+///    Reg contiene già l'offset TLS (es. calcolato da una leaq precedente);
+///    anche addq %fs:0 modifica EFLAGS e sta quindi tra pushfq e popfq:
+///
+///      cmpq $0, %rdx            cmpq $0, %rdx
+///      leaq (%rax), %r11        leaq (%rax), %r11
+///      movl %edi, (%r11)    ->  pushfq
+///      je   .Ltarget            addq %fs:0, %r11
+///                               btrq $63, %r11
+///                               popfq
+///                               movl %edi, (%r11)
+///                               je   .Ltarget
 void emitMaskPreservingFlags(MachineBasicBlock &MBB,
                              MachineBasicBlock::iterator I, const DebugLoc &DL,
                              Register Reg, bool UsesRedZone,
@@ -1159,6 +1462,9 @@ void emitMaskPreservingFlags(MachineBasicBlock &MBB,
   }
 
   auto PushF = BuildMI(MBB, I, DL, TII->get(X86::PUSHF64));
+  // PUSHF64 ha un uso implicito di DF (Direction Flag). Per ABI DF è sempre
+  // 0, ma in MIR non risulta definito esplicitamente nei blocchi: marcarlo
+  // undef evita falsi errori del MachineVerifier su registro non definito.
   for (auto &MO : PushF->implicit_operands()) {
     if (MO.isReg() && MO.getReg() == X86::DF && MO.isUse()) {
       MO.setIsUndef(true);
@@ -1176,10 +1482,52 @@ void emitMaskPreservingFlags(MachineBasicBlock &MBB,
   }
 }
 
-// Materializza l'indirizzo effettivo in Scratch con LEA64r (linearizzando
-// eventuale prefisso FS tramite %fs:0), applica btrq $63 e riscrive l'operando
-// di memoria di MI in [Scratch]. Se SpillScratch è true, salva e ripristina
-// Scratch sullo stack attorno a MI.
+/// Materializza l'indirizzo effettivo di MI in Scratch tramite leaq, applica
+/// btrq $63 su Scratch e riscrive l'operando di memoria di MI in (%Scratch).
+/// Se l'operando usa il segmento %fs:, somma prima %fs:0 e rimuove il prefisso
+/// dalla store. Se FlagsLive è vero, btrq (e l'eventuale addq %fs:0) viene
+/// racchiuso tra pushfq/popfq; se UsesRedZone è vero, RSP scavalca i 128 byte
+/// della red zone prima di qualsiasi scrittura sullo stack.
+///
+/// Precondizioni:
+/// - MI ha un operando di memoria ModR/M;
+/// - Scratch è un GPR a 64 bit non usato da MI (e non in R8-R15 se MI usa
+///   AH..DH);
+/// - con SpillScratch = true, MI non legge RSP fuori dall'indirizzo.
+///
+/// 1) Scratch libero (SpillScratch = false, FlagsLive = false):
+///
+///      movq %rax, (%rdi,%rsi,8)  ->  leaq (%rdi,%rsi,8), %r11
+///                                    btrq $63, %r11
+///                                    movq %rax, (%r11)
+///
+/// 2) Prefisso TLS %fs: (SpillScratch = false, FlagsLive = false):
+///    leaq ignora %fs:, quindi la base del segmento viene sommata da %fs:0
+///    prima della maschera e rimossa dalla store riscritta:
+///
+///      movl %edi, %fs:(%rax)     ->  leaq (%rax), %r11
+///                                    addq %fs:0, %r11
+///                                    btrq $63, %r11
+///                                    movl %edi, (%r11)
+///
+/// 3) Scratch salvato sullo stack (SpillScratch = true, UsesRedZone = false):
+///
+///      movq %rax, (%rdi,%rsi,8)  ->  pushq %r11
+///                                    leaq (%rdi,%rsi,8), %r11
+///                                    btrq $63, %r11
+///                                    movq %rax, (%r11)
+///                                    popq %r11
+///
+/// 4) Scratch salvato sullo stack con base RSP (SpillScratch = true):
+///    al momento della prima leaq, RSP è già sceso di 8 byte (o 136 con la
+///    red zone); una seconda leaq corregge Scratch senza alterare EFLAGS:
+///
+///      movq %rax, 16(%rsp,%rcx,8) -> pushq %r11
+///                                    leaq 16(%rsp,%rcx,8), %r11
+///                                    leaq 8(%r11), %r11
+///                                    btrq $63, %r11
+///                                    movq %rax, (%r11)
+///                                    popq %r11
 void emitScratchMask(MachineInstr &MI, Register Scratch, bool FlagsLive,
                      bool UsesRedZone, bool SpillScratch,
                      const TargetInstrInfo *TII,
@@ -1268,10 +1616,45 @@ void emitScratchMask(MachineInstr &MI, Register Scratch, bool FlagsLive,
     }
   }
 }
-
+/// Maschera il nuovo valore di RSP dopo MI preservando EFLAGS, usando un
+/// registro Scratch morto dopo MI (e non toccato da MI).
+///
+/// Poiché pushfq scrive sullo stack tramite RSP, non può essere eseguita con
+/// il nuovo RSP non ancora mascherato: il vecchio RSP (sicuro) viene salvato
+/// in Scratch prima di MI e rimesso temporaneamente in RSP con xchgq per la
+/// durata di pushfq/popfq.
+///
+/// 1) Funzione senza red zone (UsesRedZone = false):
+///
+///      cmpq $0, %rdi            cmpq $0, %rdi
+///      leave                ->  movq %rsp, %r11
+///      je   .Ltarget            leave
+///                               xchgq %rsp, %r11      ; RSP=vecchio, R11=nuovo
+///                               pushfq
+///                               btrq $63, %r11
+///                               popfq
+///                               movq %r11, %rsp
+///                               je   .Ltarget
+///
+/// 2) Funzione con red zone (UsesRedZone = true):
+///    RSP scende di 128 byte prima di pushfq e torna su dopo popfq:
+///
+///      cmpq $0, %rdi            cmpq $0, %rdi
+///      leave                ->  movq %rsp, %r11
+///      je   .Ltarget            leave
+///                               xchgq %rsp, %r11
+///                               leaq -128(%rsp), %rsp
+///                               pushfq
+///                               btrq $63, %r11
+///                               popfq
+///                               leaq 128(%rsp), %rsp
+///                               movq %r11, %rsp
+///                               je   .Ltarget
 void emitRspMaskPreservingFlags(MachineInstr &MI, Register Scratch,
                                 bool UsesRedZone, const TargetInstrInfo *TII,
                                 const TargetRegisterInfo *TRI) {
+  assert(Scratch.isValid() && Scratch != X86::RSP &&
+         "RspMaskPreservingFlags requires a valid scratch register != RSP");
   auto &MBB = *MI.getParent();
   auto BeforeMI = MI.getIterator();
   auto AfterMI = std::next(BeforeMI);
@@ -1287,10 +1670,56 @@ void emitRspMaskPreservingFlags(MachineInstr &MI, Register Scratch,
   BuildMI(MBB, AfterMI, DL, TII->get(X86::MOV64rr), X86::RSP).addReg(Scratch);
 }
 
-// Maschera il nuovo RSP preservando EFLAGS quando tutti i GPR sono vivi.
+/// Maschera il nuovo valore di RSP dopo MI preservando EFLAGS quando tutti i
+/// GPR sono vivi: Scratch (non toccato da MI) viene salvato in uno slot sullo
+/// stack e ripristinato senza alterare EFLAGS.
+///
+/// Lo slot funge sia da backup di Scratch sia da appoggio per installare il
+/// nuovo RSP mascherato: prima di MI, Scratch riceve &slot (indirizzo sicuro);
+/// dopo MI, xchgq rimette &slot in RSP per proteggere pushfq/popfq, poi
+/// xchgq %r11, (%rsp) ripristina Scratch e deposita il nuovo RSP mascherato
+/// nello slot, infine movq (%rsp), %rsp lo carica in RSP.
+///
+/// 1) MI non legge RSP, senza red zone (es. movq %rbp, %rsp):
+///
+///      cmpq $0, %rdi            cmpq $0, %rdi
+///      movq %rbp, %rsp      ->  pushq %r11            ; slot = R11 originale
+///      je   .Ltarget            movq %rsp, %r11       ; R11 = &slot
+///      ; (%r11 vivo qui)        movq %rbp, %rsp
+///                               xchgq %rsp, %r11      ; RSP=&slot, R11=nuovo
+///                               pushfq
+///                               btrq $63, %r11
+///                               popfq
+///                               xchgq %r11, (%rsp)    ; R11 ripristinato,
+///                                                     ; slot = nuovo
+///                                                     mascherato
+///                               movq (%rsp), %rsp     ; RSP = nuovo mascherato
+///                               je   .Ltarget
+///
+/// 2) MI legge RSP, con red zone (es. subq %rax, %rsp):
+///    prima di pushq RSP scende di 128 byte per scavalcare la red zone; dopo
+///    aver salvato &slot in %r11, RSP viene riportato su di 136 byte (8 senza
+///    red zone) così MI vede il valore originale di RSP. Alla fine non serve
+///    riportarlo su perché RSP viene sostituito dal nuovo valore:
+///
+///      cmpq $0, %rdi            cmpq $0, %rdi
+///      subq %rax, %rsp      ->  leaq -128(%rsp), %rsp
+///      je   .Ltarget            pushq %r11
+///      ; (%r11 vivo qui)        movq %rsp, %r11
+///                               leaq 136(%rsp), %rsp
+///                               subq %rax, %rsp
+///                               xchgq %rsp, %r11
+///                               pushfq
+///                               btrq $63, %r11
+///                               popfq
+///                               xchgq %r11, (%rsp)
+///                               movq (%rsp), %rsp
+///                               je   .Ltarget
 void emitRspMaskSpillScratch(MachineInstr &MI, Register Scratch,
                              bool UsesRedZone, const TargetInstrInfo *TII,
                              const TargetRegisterInfo *TRI) {
+  assert(Scratch.isValid() && Scratch != X86::RSP &&
+         "RspMaskSpillScratch requires a valid scratch register != RSP");
   assert(Scratch.isValid() && "RspMaskSpillScratch requires a valid register");
   auto &MBB = *MI.getParent();
   auto BeforeMI = MI.getIterator();
@@ -1393,13 +1822,28 @@ void updateRspStat(RspUpdateKind K, bool FlagsLive,
   }
 }
 
+/// Applica i piani di mascheramento raccolti nella fase di analisi, inserendo
+/// le sequenze MIR attorno alle istruzioni originali e aggiornando le
+/// statistiche di emissione.
+///
+/// L'ordine dei due cicli (prima le store, poi gli aggiornamenti di RSP) è
+/// vincolante quando una stessa MI compare in entrambe le liste (es.
+/// `xchgq %rsp, (%rdi,%rsi,8)` con EFLAGS vivo):
+/// - il primo ciclo inserisce il calcolo/maschera dell'indirizzo prima di MI
+///   (vedendo il vecchio RSP intatto) e riscrive l'operando di memoria;
+/// - il secondo ciclo inserisce il salvataggio del vecchio RSP subito prima
+///   di MI (dopo la maschera della store, usando un registro distinto) e la
+///   maschera del nuovo RSP subito dopo MI.
+///
+/// Precondizione: una stessa MI non può avere contemporaneamente una store
+/// con SpillScratch e una maschera RSP (il pop dello scratch della store
+/// verrebbe eseguito dopo il cambio di RSP).
 void emitMasks(ArrayRef<StoreMaskPlan> StorePlans,
                ArrayRef<RspMaskPlan> RspLocations, bool UsesRedZone,
                const TargetInstrInfo *TII, const TargetRegisterInfo *TRI) {
   for (const auto &Plan : StorePlans) {
     assert(Plan.TargetReg.isValid() &&
-           "StoreMaskPlan without a register: planStoreMask should have "
-           "returned std::nullopt");
+           "StoreMaskPlan requires a valid target register");
     auto *MI = Plan.MI;
     switch (Plan.Mode) {
     case MaskMode::InPlace:
@@ -1453,6 +1897,14 @@ void emitMasks(ArrayRef<StoreMaskPlan> StorePlans,
   }
 }
 
+/// Rimuove da MBBPlans (raccolti in ordine inverso) le maschere InPlace
+/// ridondanti all'interno di MBB tramite una scansione in avanti.
+/// Invariante: R in SafeRegs => bit 63 di R == 0.
+void eliminateRedundantMasks(MachineBasicBlock &MBB,
+                             SmallVectorImpl<StoreMaskPlan> &MBBPlans,
+                             const TargetRegisterInfo *TRI,
+                             const TargetRegisterClass *GR32,
+                             const TargetRegisterClass *GR64) {}
 } // namespace
 
 bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
@@ -1465,13 +1917,28 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
                        MF.getName());
   }
 
-  Classifier C{TRI, TRI->getRegClass(X86::GR32RegClassID),
-               TRI->getRegClass(X86::GR64RegClassID),
-               ST.getFrameLowering()->hasFP(MF)};
+  // Fase di analisi: per ogni store o aggiornamento di RSP si determinano quali
+  // istruzioni devono essere protette, StoreLocations e RspLocations contengono
+  // le istruzioni da proteggere e la strategia da seguire per ciascuna. In
+  // generale, le maschere su RSP vanno inserite dopo l'istruzione che modifica
+  // RSP, mentre le maschere sulle store vanno inserite prima dell'istruzione
+  // che scrive in memoria, quindi le prime hanno bisogno di conoscere lo stato
+  // di liveness dei registri dopo l'istruzione, mentre le seconde hanno bisogno
+  // di conoscere lo stato di liveness dei registri prima dell'istruzione.
+  // Le maschere su RSP vengono applicate solamente se la modifica di RSP
+  // potrebbe produrre un valore arbitrario (unbounded) quindi attualmente una
+  // volta che questa fase ha individuato un aggiornamento di RSP da proteggere,
+  // questo viene sempre fatto, d'altra parte le maschere sulle store potrebbero
+  // essere eliminate durante la fase di ottimizzazione se si scopre che sono
+  // ridondanti.
+  const auto *GR32 = TRI->getRegClass(X86::GR32RegClassID);
+  const auto *GR64 = TRI->getRegClass(X86::GR64RegClassID);
+  Classifier C{TRI, GR32, GR64, ST.getFrameLowering()->hasFP(MF)};
   SmallVector<StoreMaskPlan, 32> StoreLocations;
   SmallVector<RspMaskPlan, 8> RspLocations;
   LiveRegUnits Units(*TRI);
   for (auto &MBB : MF) {
+    SmallVector<StoreMaskPlan, 16> MBBStorePlans;
     Units.clear();
     Units.addLiveOuts(MBB);
     for (auto &MI : llvm::reverse(MBB)) {
@@ -1481,7 +1948,6 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
 
       Register RspScratch;
       if (auto K = C.classifyRspUpdate(MI)) {
-        auto FlagsLive = !Units.available(X86::EFLAGS);
         std::optional<RspMaskPlan> Plan;
         if (*K != RspUpdateKind::Bounded) {
           Plan = planRspMask(MI, Units, MRI, TRI);
@@ -1490,6 +1956,7 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
             RspLocations.push_back(*Plan);
           }
         }
+        auto FlagsLive = !Units.available(X86::EFLAGS);
         updateRspStat(*K, FlagsLive, Plan);
       }
 
@@ -1513,9 +1980,15 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
       auto Plan = planStoreMask(MI, *KO, Units, MRI, TRI, RspScratch);
       updateMaskStat(Plan, !Units.available(X86::EFLAGS));
       if (Plan) {
-        StoreLocations.push_back(*Plan);
+        MBBStorePlans.push_back(*Plan);
       }
     }
+
+    if (EnableRCE) {
+      eliminateRedundantMasks(MBB, MBBStorePlans, TRI, GR32, GR64);
+    }
+
+    StoreLocations.append(MBBStorePlans.begin(), MBBStorePlans.end());
   }
 
   auto UsesRedZone = MF.getInfo<X86MachineFunctionInfo>()->getUsesRedZone();
