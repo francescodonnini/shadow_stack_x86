@@ -55,11 +55,11 @@ STATISTIC(NumMaskedSpillScratchFlags,
           "Stores masked via LEA + spilled scratch preserving live EFLAGS");
 STATISTIC(NumRspMaskedFlagsSpill,
           "RSP writes masked preserving live EFLAGS with spilled scratch");
-STATISTIC(NumRedundantMasksEliminated,
-          "In-place store masks eliminated as redundant (RCE)");
+STATISTIC(NumRedundantInPlaceMasksEliminated,
+          "In-place store masks eliminated as redundant (RIPME)");
 
-static cl::opt<bool> EnableRCE(
-    "x86-shadow-stack-mask-rce",
+static cl::opt<bool> EnableRIPME(
+    "x86-shadow-stack-mask-ripme",
     cl::desc("Eliminate redundant in-place store masks within basic blocks"),
     cl::init(true), cl::Hidden);
 
@@ -1838,7 +1838,7 @@ void updateRspStat(RspUpdateKind K, bool FlagsLive,
 /// con SpillScratch e una maschera RSP (il pop dello scratch della store
 /// verrebbe eseguito dopo il cambio di RSP).
 void emitMasks(ArrayRef<StoreMaskPlan> StorePlans,
-               ArrayRef<RspMaskPlan> RspLocations, bool UsesRedZone,
+               ArrayRef<RspMaskPlan> RspPlans, bool UsesRedZone,
                const TargetInstrInfo *TII, const TargetRegisterInfo *TRI) {
   for (const auto &Plan : StorePlans) {
     assert(Plan.TargetReg.isValid() &&
@@ -1878,7 +1878,7 @@ void emitMasks(ArrayRef<StoreMaskPlan> StorePlans,
     }
   }
 
-  for (const auto &Plan : RspLocations) {
+  for (const auto &Plan : RspPlans) {
     auto *MI = Plan.MI;
     if (Plan.FlagsLive) {
       if (Plan.SpillScratch) {
@@ -1898,12 +1898,132 @@ void emitMasks(ArrayRef<StoreMaskPlan> StorePlans,
 
 /// Rimuove da MBBPlans (raccolti in ordine inverso) le maschere InPlace
 /// ridondanti all'interno di MBB tramite una scansione in avanti.
-/// Invariante: R in SafeRegs => bit 63 di R == 0.
-void eliminateRedundantMasks(MachineBasicBlock &MBB,
-                             SmallVectorImpl<StoreMaskPlan> &MBBPlans,
-                             const TargetRegisterInfo *TRI,
-                             const TargetRegisterClass *GR32,
-                             const TargetRegisterClass *GR64) {}
+///
+/// Invariante di SafeRegs: un registro R appartiene a SafeRegs in un dato
+/// punto del blocco se e solo se il suo bit 63 è garantito essere 0 (perché
+/// è già stato mascherato con `btrq $63` e non è stato modificato né ricaricato
+/// dalla memoria).
+///
+/// 1) Caso base — maschera eliminata (accessi successivi a campi di una struct
+///    con stessa base e offset immediato costante, tutti MaskMode::InPlace):
+///
+///      btrq $63, %rdi              btrq $63, %rdi
+///      movq %rax, 8(%rdi)      ->  movq %rax, 8(%rdi)
+///      btrq $63, %rdi              movq %rbx, 16(%rdi)
+///      movq %rbx, 16(%rdi)
+///
+/// 2) Invalidazione per modifica / reload / call / inline asm:
+///    qualunque scrittura su R (inclusi sub-registri e reload da spill slot)
+///    invalida R; `call` e `inline asm` svuotano l'intero insieme:
+///
+///      btrq $63, %rdi              btrq $63, %rdi
+///      movq %rax, 8(%rdi)      ->  movq %rax, 8(%rdi)
+///      movq (%rsi), %rdi           movq (%rsi), %rdi   ; invalida %rdi
+///      btrq $63, %rdi              btrq $63, %rdi      ; necessaria
+///      movq %rbx, 16(%rdi)         movq %rbx, 16(%rdi)
+///
+/// 3) Istruzione InPlace che modifica il proprio registro base (es. rep stosq):
+///    la maschera precede MI, quindi il piano viene valutato prima di
+///    applicare l'effetto di MI su SafeRegs; MI poi rimuove %rdi così una
+///    store successiva viene ri-mascherata:
+///
+///      btrq $63, %rdi              btrq $63, %rdi
+///      rep stosq               ->  rep stosq           ; modifica %rdi ->
+///      invalida btrq $63, %rdi     btrq $63, %rdi      ; mantenuta
+///      movq %rax, (%rdi)           movq %rax, (%rdi)
+///
+/// 4) Invalidazione per scratch salvato sullo stack
+///    (StoreMaskPlan::SpillScratch o RspMaskPlan con FlagsLive):
+///    lo scratch viene salvato sullo stack (memoria user-space scrivibile) e
+///    ricaricato dopo MI: la store stessa o un thread concorrente potrebbero
+///    corrompere lo slot prima del reload, quindi il registro non è più safe:
+///
+///      btrq $63, %r11              btrq $63, %r11
+///      movq %rax, (%r11)           movq %rax, (%r11)
+///      pushq %r11                  pushq %r11          ; spill sullo stack
+///      leaq (%rdi,%rsi,8), %r11 -> leaq (%rdi,%rsi,8), %r11
+///      btrq $63, %r11              btrq $63, %r11
+///      movq %rcx, (%r11)           movq %rcx, (%r11)
+///      popq %r11                   popq %r11           ; reload -> invalida
+///      %r11 btrq $63, %r11         btrq $63, %r11      ; mantenuta movq
+///      %rdx, 8(%r11)               movq %rdx, 8(%r11)
+///
+/// 5) Coesistenza di StoreMaskPlan e RspMaskPlan sulla stessa MI (es.
+///    `xchgq %rsp, (%rdi)` con EFLAGS vivo):
+///    l'ordine di valutazione (StorePlan -> RspPlan -> effetti di MI)
+///    rispecchia 1:1 l'ordine delle istruzioni emesse attorno a MI; i due
+///    registri sono disgiunti perché lo scratch di RspPlan non è usato da MI:
+///
+///      btrq $63, %rdi              ; 1. StorePlan (valutato per primo)
+///      pushq %r11                  ; 2. RspPlan pre-MI (invalida %r11 per
+///      movq  %rsp, %r11            ;    le istruzioni successive)
+///      xchgq %rsp, (%rdi)          ; 3. MI (invalida i registri modificati)
+///      xchgq %rsp, %r11            ; 4. RspPlan post-MI
+///      pushfq
+///      btrq $63, %r11
+///      popfq
+///      xchgq %r11, (%rsp)
+///      movq  (%rsp), %rsp
+void eliminateLocalRedundantInPlaceMasks(
+    MachineBasicBlock &MBB, SmallVectorImpl<StoreMaskPlan> &MBBPlans,
+    ArrayRef<RspMaskPlan> MBBRspPlans, const TargetRegisterInfo *TRI) {
+  if (MBBPlans.size() < 2) {
+    return;
+  }
+
+  // MBBPlans è stato raccolto scorrendo MBB all'indietro: lo riallineiamo
+  // all'ordine di esecuzione del blocco per avanzare con un semplice indice.
+  std::reverse(MBBPlans.begin(), MBBPlans.end());
+  SmallVector<StoreMaskPlan, 16> Kept;
+  Kept.reserve(MBBPlans.size());
+  SmallVector<Register, 16> SafeRegs;
+  auto PlanIdx = (size_t)0;
+  auto RspRemaining = MBBRspPlans.size();
+  for (auto &MI : MBB) {
+    if (PlanIdx == MBBPlans.size()) {
+      break;
+    }
+
+    if (MI.isDebugInstr()) {
+      continue;
+    }
+
+    if (&MI == MBBPlans[PlanIdx].MI) {
+      const auto &Plan = MBBPlans[PlanIdx++];
+      if (Plan.Mode == MaskMode::InPlace) {
+        if (llvm::is_contained(SafeRegs, Plan.TargetReg)) {
+          ++NumRedundantInPlaceMasksEliminated;
+        } else {
+          SafeRegs.push_back(Plan.TargetReg);
+          Kept.push_back(Plan);
+        }
+      } else {
+        // WithScratch sovrascrive TargetReg; SpillScratch lo salva e lo
+        // ricarica dallo stack (dove MI stessa o un thread concorrente
+        // possono sovrascriverlo): in entrambi i casi TargetReg non è più safe.
+        llvm::erase(SafeRegs, Plan.TargetReg);
+        Kept.push_back(Plan);
+      }
+    }
+
+    if (RspRemaining > 0 && &MI == MBBRspPlans[RspRemaining - 1].MI) {
+      const auto &RspPlan = MBBRspPlans[--RspRemaining];
+      if (RspPlan.FlagsLive) {
+        llvm::erase(SafeRegs, RspPlan.ScratchReg);
+      }
+    }
+
+    if (MI.isCall() || MI.isInlineAsm()) {
+      SafeRegs.clear();
+    } else {
+      llvm::erase_if(SafeRegs,
+                     [&](Register R) { return MI.modifiesRegister(R, TRI); });
+    }
+  }
+
+  assert(PlanIdx == MBBPlans.size() && "All MBBPlans must belong to MBB");
+  MBBPlans = std::move(Kept);
+}
 } // namespace
 
 bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
@@ -1917,7 +2037,7 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
   }
 
   // Fase di analisi: per ogni store o aggiornamento di RSP si determinano quali
-  // istruzioni devono essere protette, StoreLocations e RspLocations contengono
+  // istruzioni devono essere protette, StorePlans e RspPlans contengono
   // le istruzioni da proteggere e la strategia da seguire per ciascuna. In
   // generale, le maschere su RSP vanno inserite dopo l'istruzione che modifica
   // RSP, mentre le maschere sulle store vanno inserite prima dell'istruzione
@@ -1933,11 +2053,12 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
   const auto *GR32 = TRI->getRegClass(X86::GR32RegClassID);
   const auto *GR64 = TRI->getRegClass(X86::GR64RegClassID);
   Classifier C{TRI, GR32, GR64, ST.getFrameLowering()->hasFP(MF)};
-  SmallVector<StoreMaskPlan, 32> StoreLocations;
-  SmallVector<RspMaskPlan, 8> RspLocations;
+  SmallVector<StoreMaskPlan, 32> StorePlans;
+  SmallVector<RspMaskPlan, 16> RspPlans;
   LiveRegUnits Units(*TRI);
   for (auto &MBB : MF) {
     SmallVector<StoreMaskPlan, 16> MBBStorePlans;
+    auto MBBRspBegin = RspPlans.size();
     Units.clear();
     Units.addLiveOuts(MBB);
     for (auto &MI : llvm::reverse(MBB)) {
@@ -1952,7 +2073,7 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
           Plan = planRspMask(MI, Units, MRI, TRI);
           if (Plan) {
             RspScratch = Plan->ScratchReg;
-            RspLocations.push_back(*Plan);
+            RspPlans.push_back(*Plan);
           }
         }
         auto FlagsLive = !Units.available(X86::EFLAGS);
@@ -1983,14 +2104,17 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
       }
     }
 
-    if (EnableRCE) {
-      eliminateRedundantMasks(MBB, MBBStorePlans, TRI, GR32, GR64);
+    if (EnableRIPME) {
+      eliminateLocalRedundantInPlaceMasks(
+          MBB, MBBStorePlans, ArrayRef(RspPlans).drop_front(MBBRspBegin), TRI);
     }
 
-    StoreLocations.append(MBBStorePlans.begin(), MBBStorePlans.end());
+    StorePlans.append(MBBStorePlans.begin(), MBBStorePlans.end());
   }
 
+  // Fase di modifica del codice: le maschere vengono materializzate in MIR nei
+  // punti in cui sono state individuate istruzioni di scrittura da proteggere.
   auto UsesRedZone = MF.getInfo<X86MachineFunctionInfo>()->getUsesRedZone();
-  emitMasks(StoreLocations, RspLocations, UsesRedZone, TII, TRI);
-  return !StoreLocations.empty() || !RspLocations.empty();
+  emitMasks(StorePlans, RspPlans, UsesRedZone, TII, TRI);
+  return !StorePlans.empty() || !RspPlans.empty();
 }
