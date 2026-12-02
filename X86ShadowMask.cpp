@@ -1741,7 +1741,6 @@ void emitRspMaskSpillScratch(MachineInstr &MI, Register Scratch,
                              const TargetRegisterInfo *TRI) {
   assert(Scratch.isValid() && Scratch != X86::RSP &&
          "RspMaskSpillScratch requires a valid scratch register != RSP");
-  assert(Scratch.isValid() && "RspMaskSpillScratch requires a valid register");
   auto &MBB = *MI.getParent();
   auto BeforeMI = MI.getIterator();
   auto AfterMI = std::next(BeforeMI);
