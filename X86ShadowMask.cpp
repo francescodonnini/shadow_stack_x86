@@ -61,7 +61,7 @@ STATISTIC(NumRedundantInPlaceMasksEliminated,
 static cl::opt<bool> EnableRIPME(
     "x86-shadow-stack-mask-ripme",
     cl::desc("Eliminate redundant in-place store masks within basic blocks"),
-    cl::init(true), cl::Hidden);
+    cl::init(false), cl::Hidden);
 
 char X86ShadowStackMaskPass::ID = 0;
 
@@ -2045,6 +2045,8 @@ void eliminateLocalRedundantInPlaceMasks(
   assert(PlanIdx == MBBPlans.size() && "All MBBPlans must belong to MBB");
   MBBPlans = std::move(Kept);
 }
+
+void applyCrossBlockRIPME() {}
 } // namespace
 
 bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
