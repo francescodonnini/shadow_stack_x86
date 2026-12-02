@@ -27,24 +27,27 @@ bool X86ShadowStackPass::doInitialization(Module &M) {
 }
 
 bool X86ShadowStackPass::runOnMachineFunction(MachineFunction &MF) {
-  bool IsLeaf = !MF.getFrameInfo().hasCalls();
-  if (IsLeaf) {
-    return false;
-  }
-
   instrumentPreamble(MF);
 
-  TrapBB = nullptr;
-  RegScavenger RS;
+  SmallVector<MachineBasicBlock *, 16> Originals;
   for (auto &MBB : MF) {
-    RS.enterBasicBlockEnd(MBB);
-    auto I = MBB.end();
-    while (I != MBB.begin()) {
+    Originals.push_back(&MBB);
+  }
+
+  TrapBB = nullptr;
+  const auto *TRI = MF.getSubtarget().getRegisterInfo();
+  LiveRegUnits Live(*TRI);
+  for (auto &MBB : Originals) {
+    Live.clear();
+    Live.addLiveOuts(*MBB);
+    auto I = MBB->end();
+    while (I != MBB->begin()) {
       --I;
+      Live.stepBackward(*I);
       if (I->isReturn()) {
-        instrumentRet(MF, MBB, RS, I);
+        instrumentRet(MF, *MBB, Live, I);
+        break;
       }
-      RS.backward(I);
     }
   }
 
@@ -143,29 +146,36 @@ void X86ShadowStackPass::instrumentPreamble(MachineFunction &MF) {
 }
 
 void X86ShadowStackPass::instrumentRet(MachineFunction &MF,
-                                       MachineBasicBlock &MBB, RegScavenger &RS,
+                                       MachineBasicBlock &MBB,
+                                       const LiveRegUnits &LiveBefore,
                                        MachineBasicBlock::iterator MI) {
   const auto *TII = MF.getSubtarget().getInstrInfo();
+  const auto *TRI = MF.getSubtarget().getRegisterInfo();
+  const auto &MRI = MF.getRegInfo();
   auto DL = MI->getDebugLoc();
 
+  constexpr MCPhysReg Candidates[] = {X86::R11, X86::R10, X86::R9,  X86::R8,
+                                      X86::RCX, X86::RDX, X86::RSI, X86::RDI};
+
+  Register ScratchReg;
+  for (auto R : Candidates) {
+    if (!MRI.isReserved(R) && LiveBefore.available(R)) {
+      ScratchReg = R;
+      break;
+    }
+  }
+
   int64_t RspOffset = 0;
-  const auto *TRI = MF.getSubtarget().getRegisterInfo();
-  auto ScratchReg = RS.scavengeRegisterBackwards(
-      *TRI->getRegClass(X86::GR64RegClassID), MI, false, 0, false);
-  auto NeedManualSpilling = !ScratchReg.isValid();
+  bool NeedManualSpilling = !ScratchReg.isValid();
   if (NeedManualSpilling) {
     ScratchReg = X86::R11;
-    BuildMI(MBB, MI, DL, TII->get(X86::PUSH64r))
-        .addReg(ScratchReg, RegState::Undef);
+    // R11 è vivo: non va marcato RegState::Undef.
+    BuildMI(MBB, MI, DL, TII->get(X86::PUSH64r)).addReg(ScratchReg);
     RspOffset = 8;
   }
 
-  // movq __ss_shadow_offset@GOTPCREL(%rip), %scratch
-  // movq (%scratch), %scratch                 -> scratch = offset
   emitLoadOffset(MBB, MI, DL, TII, ScratchReg);
 
-  // movq RspOffset(%rsp,%scratch,1), %scratch
-  // scratch = *(ret_slot + offset)
   BuildMI(MBB, MI, DL, TII->get(X86::MOV64rm), ScratchReg)
       .addReg(X86::RSP)
       .addImm(1)
@@ -173,20 +183,15 @@ void X86ShadowStackPass::instrumentRet(MachineFunction &MF,
       .addImm(RspOffset)
       .addReg(0);
 
-  switch (Strategy) {
-  case ViolationStrategy::BlindWrite:
-    // movq %scratch, RspOffset(%rsp)
-    // overwrites normal return address
+  if (Strategy == ViolationStrategy::BlindWrite) {
     BuildMI(MBB, MI, DL, TII->get(X86::MOV64mr))
-        .addReg(X86::RSP)    // Base (Memory source)
-        .addImm(1)           // Scale (Memory source))
-        .addReg(0)           // Index (Memory source)
-        .addImm(RspOffset)   // Displacement (Memory source)
-        .addReg(0)           // Segment (Memory source)
-        .addReg(ScratchReg); // Source
-    break;
-  case ViolationStrategy::Trap:
-    // cmpq %scratch, RspOffset(%rsp)
+        .addReg(X86::RSP)
+        .addImm(1)
+        .addReg(0)
+        .addImm(RspOffset)
+        .addReg(0)
+        .addReg(ScratchReg);
+  } else {
     BuildMI(MBB, MI, DL, TII->get(X86::CMP64mr))
         .addReg(X86::RSP)
         .addImm(1)
@@ -194,21 +199,22 @@ void X86ShadowStackPass::instrumentRet(MachineFunction &MF,
         .addImm(RspOffset)
         .addReg(0)
         .addReg(ScratchReg);
-    break;
   }
 
   if (NeedManualSpilling) {
-    // Put back to the scratch register its original value stored on the stack
-    // It's a safe operation because POP doesn't change EFLAGS (might be used by
-    // JCC_1)
     BuildMI(MBB, MI, DL, TII->get(X86::POP64r), ScratchReg);
   }
 
   if (Strategy == ViolationStrategy::Trap) {
-    BuildMI(MBB, MI, DL, TII->get(X86::JCC_1))
-        .addMBB(getOrCreateTrapBB(MF, DL))
-        .addImm(X86::COND_NE);
-    MBB.addSuccessor(TrapBB);
+    auto *RetBB = MF.CreateMachineBasicBlock(MBB.getBasicBlock());
+    MF.insert(std::next(MBB.getIterator()), RetBB);
+    RetBB->splice(RetBB->end(), &MBB, MI, MBB.end());
+    RetBB->transferSuccessors(&MBB);
+
+    auto *Trap = getOrCreateTrapBB(MF, DL);
+    BuildMI(&MBB, DL, TII->get(X86::JCC_1)).addMBB(Trap).addImm(X86::COND_NE);
+    MBB.addSuccessor(Trap, BranchProbability::getZero());
+    MBB.addSuccessor(RetBB, BranchProbability::getOne());
   }
 }
 

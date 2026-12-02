@@ -2,7 +2,6 @@
 #define X86_SHADOW_STACK_PASS_H
 
 #include "llvm/CodeGen/MachineFunctionPass.h"
-#include "llvm/CodeGen/RegisterScavenging.h"
 #include "llvm/Pass.h"
 
 #define X86_SHADOW_STACK_PASS_NAME "x86-shadow-stack"
@@ -38,7 +37,8 @@ private:
   void instrumentPreamble(MachineFunction &MF);
 
   void instrumentRet(MachineFunction &MF, MachineBasicBlock &MBB,
-                     RegScavenger &RS, MachineBasicBlock::iterator I);
+                     const LiveRegUnits &LiveBefore,
+                     MachineBasicBlock::iterator I);
 
   void emitLoadOffset(MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
                       const DebugLoc &DL, const TargetInstrInfo *TII,
