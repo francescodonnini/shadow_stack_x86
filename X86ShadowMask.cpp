@@ -4,6 +4,7 @@
 #include "MCTargetDesc/X86MCTargetDesc.h"
 #include "X86InstrInfo.h"
 #include "X86MachineFunctionInfo.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/LiveRegUnits.h"
@@ -1917,6 +1918,137 @@ void emitMasks(ArrayRef<StoreMaskPlan> StorePlans,
   }
 }
 
+struct BlockInfo {
+  SmallVector<StoreMaskPlan, 8> StorePlans;
+  SmallVector<RspMaskPlan, 4> RspPlans;
+};
+
+constexpr unsigned NumSafeRegs = 16;
+
+constexpr MCPhysReg Gpr64ById[] = {X86::RAX, X86::RCX, X86::RDX, X86::RBX,
+                                   X86::RSP, X86::RBP, X86::RSI, X86::RDI,
+                                   X86::R8,  X86::R9,  X86::R10, X86::R11,
+                                   X86::R12, X86::R13, X86::R14, X86::R15};
+
+std::optional<unsigned> gpr64Id(MCPhysReg Reg) {
+  switch (Reg) {
+  case X86::RAX:
+    return 0;
+  case X86::RCX:
+    return 1;
+  case X86::RDX:
+    return 2;
+  case X86::RBX:
+    return 3;
+  case X86::RSP:
+    return 4;
+  case X86::RBP:
+    return 5;
+  case X86::RSI:
+    return 6;
+  case X86::RDI:
+    return 7;
+  case X86::R8:
+    return 8;
+  case X86::R9:
+    return 9;
+  case X86::R10:
+    return 10;
+  case X86::R11:
+    return 11;
+  case X86::R12:
+    return 12;
+  case X86::R13:
+    return 13;
+  case X86::R14:
+    return 14;
+  case X86::R15:
+    return 15;
+  default:
+    return std::nullopt;
+  }
+}
+
+bool hasHiddenEntry(const MachineBasicBlock &MBB) {
+  return MBB.isEntryBlock() || MBB.isEHPad() || MBB.hasAddressTaken() ||
+         MBB.isInlineAsmBrIndirectTarget();
+}
+
+BitVector scanBlock(
+    const MachineBasicBlock &MBB, const BlockInfo &Info,
+    const BitVector &SafeIn, const TargetRegisterInfo *TRI,
+    function_ref<void(const StoreMaskPlan &, const BitVector &)> OnStorePlan) {
+  auto Safe = SafeIn;
+  size_t StoreIdx = 0;
+  size_t RspIdx = 0;
+  for (const auto &MI : MBB) {
+    if (MI.isDebugInstr()) {
+      continue;
+    }
+
+    if (StoreIdx < Info.StorePlans.size() &&
+        Info.StorePlans[StoreIdx].MI == &MI) {
+      const auto &Plan = Info.StorePlans[StoreIdx++];
+      OnStorePlan(Plan, Safe);
+      if (auto Id = gpr64Id(Plan.TargetReg)) {
+        if (Plan.Mode == MaskMode::InPlace) {
+          Safe.set(*Id);
+        } else {
+          Safe.reset(*Id);
+        }
+      }
+    }
+
+    if (RspIdx < Info.RspPlans.size() && Info.RspPlans[RspIdx].MI == &MI) {
+      const auto &Plan = Info.RspPlans[RspIdx++];
+      if (Plan.FlagsLive) {
+        if (auto Id = gpr64Id(Plan.ScratchReg)) {
+          Safe.reset(*Id);
+        }
+      }
+    }
+
+    if (MI.isCall() || MI.isInlineAsm()) {
+      Safe.reset();
+      continue;
+    }
+
+    for (unsigned Id = 0; Id < std::size(Gpr64ById); ++Id) {
+      if (Safe.test(Id) && MI.modifiesRegister(Gpr64ById[Id], TRI)) {
+        Safe.reset(Id);
+      }
+    }
+  }
+
+  assert(StoreIdx == Info.StorePlans.size() && RspIdx == Info.RspPlans.size() &&
+         "Plans not in block order");
+  return Safe;
+}
+
+/// Funzione di trasferimento del punto fisso: SafeOut dato SafeIn.
+BitVector transfer(const MachineBasicBlock &MBB, const BlockInfo &Info,
+                   const BitVector &SafeIn, const TargetRegisterInfo *TRI) {
+  return scanBlock(MBB, Info, SafeIn, TRI,
+                   [](const StoreMaskPlan &, const BitVector &) {});
+}
+
+/// Rimuove da Info le plan InPlace il cui TargetReg è già protetto.
+void eliminateRedundantInPlaceMasks(const MachineBasicBlock &MBB,
+                                    BlockInfo &Info, const BitVector &SafeIn,
+                                    const TargetRegisterInfo *TRI) {
+  SmallVector<StoreMaskPlan, 8> Kept;
+  scanBlock(MBB, Info, SafeIn, TRI,
+            [&](const StoreMaskPlan &Plan, const BitVector &Safe) {
+              auto Id = gpr64Id(Plan.TargetReg);
+              if (Plan.Mode == MaskMode::InPlace && Id && Safe.test(*Id)) {
+                ++NumRedundantInPlaceMasksEliminated;
+              } else {
+                Kept.push_back(Plan);
+              }
+            });
+  Info.StorePlans = std::move(Kept);
+}
+
 /// Rimuove da MBBPlans (raccolti in ordine inverso) le maschere InPlace
 /// ridondanti all'interno di MBB tramite una scansione in avanti.
 ///
@@ -1985,68 +2117,39 @@ void emitMasks(ArrayRef<StoreMaskPlan> StorePlans,
 ///      popfq
 ///      xchgq %r11, (%rsp)
 ///      movq  (%rsp), %rsp
-void eliminateLocalRedundantInPlaceMasks(
-    MachineBasicBlock &MBB, SmallVectorImpl<StoreMaskPlan> &MBBPlans,
-    ArrayRef<RspMaskPlan> MBBRspPlans, const TargetRegisterInfo *TRI) {
-  if (MBBPlans.size() < 2) {
-    return;
-  }
-
-  // MBBPlans è stato raccolto scorrendo MBB all'indietro: lo riallineiamo
-  // all'ordine di esecuzione del blocco per avanzare con un semplice indice.
-  std::reverse(MBBPlans.begin(), MBBPlans.end());
-  SmallVector<StoreMaskPlan, 16> Kept;
-  Kept.reserve(MBBPlans.size());
-  SmallVector<Register, 16> SafeRegs;
-  auto PlanIdx = (size_t)0;
-  auto RspRemaining = MBBRspPlans.size();
-  for (auto &MI : MBB) {
-    if (PlanIdx == MBBPlans.size()) {
-      break;
-    }
-
-    if (MI.isDebugInstr()) {
-      continue;
-    }
-
-    if (&MI == MBBPlans[PlanIdx].MI) {
-      const auto &Plan = MBBPlans[PlanIdx++];
-      if (Plan.Mode == MaskMode::InPlace) {
-        if (llvm::is_contained(SafeRegs, Plan.TargetReg)) {
-          ++NumRedundantInPlaceMasksEliminated;
-        } else {
-          SafeRegs.push_back(Plan.TargetReg);
-          Kept.push_back(Plan);
+void applyCrossBlockRIPME(SmallVectorImpl<BlockInfo> &Blocks,
+                          MachineFunction &MF, const TargetRegisterInfo *TRI) {
+  auto N = MF.getNumBlockIDs();
+  SmallVector<BitVector> SafeIn(N, BitVector(NumSafeRegs, false));
+  SmallVector<BitVector> SafeOut(N, BitVector(NumSafeRegs, true));
+  ReversePostOrderTraversal<MachineFunction *> RPOT(&MF);
+  bool Changed;
+  do {
+    Changed = false;
+    for (const auto &MBB : RPOT) {
+      auto B = MBB->getNumber();
+      BitVector In(NumSafeRegs, !hasHiddenEntry(*MBB));
+      if (!hasHiddenEntry(*MBB)) {
+        for (auto *Pred : MBB->predecessors()) {
+          In &= SafeOut[Pred->getNumber()];
         }
-      } else {
-        // WithScratch sovrascrive TargetReg; SpillScratch lo salva e lo
-        // ricarica dallo stack (dove MI stessa o un thread concorrente
-        // possono sovrascriverlo): in entrambi i casi TargetReg non è più safe.
-        llvm::erase(SafeRegs, Plan.TargetReg);
-        Kept.push_back(Plan);
+      }
+
+      auto Out = transfer(*MBB, Blocks[B], In, TRI);
+      SafeIn[B] = In;
+      if (Out != SafeOut[B]) {
+        SafeOut[B] = std::move(Out);
+        Changed = true;
       }
     }
 
-    if (RspRemaining > 0 && &MI == MBBRspPlans[RspRemaining - 1].MI) {
-      const auto &RspPlan = MBBRspPlans[--RspRemaining];
-      if (RspPlan.FlagsLive) {
-        llvm::erase(SafeRegs, RspPlan.ScratchReg);
-      }
-    }
+  } while (Changed);
 
-    if (MI.isCall() || MI.isInlineAsm()) {
-      SafeRegs.clear();
-    } else {
-      llvm::erase_if(SafeRegs,
-                     [&](Register R) { return MI.modifiesRegister(R, TRI); });
-    }
+  for (auto &MBB : MF) {
+    auto B = MBB.getNumber();
+    eliminateRedundantInPlaceMasks(MBB, Blocks[B], SafeIn[B], TRI);
   }
-
-  assert(PlanIdx == MBBPlans.size() && "All MBBPlans must belong to MBB");
-  MBBPlans = std::move(Kept);
 }
-
-void applyCrossBlockRIPME() {}
 } // namespace
 
 bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
@@ -2076,12 +2179,10 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
   const auto *GR32 = TRI->getRegClass(X86::GR32RegClassID);
   const auto *GR64 = TRI->getRegClass(X86::GR64RegClassID);
   Classifier C{TRI, GR32, GR64, ST.getFrameLowering()->hasFP(MF)};
-  SmallVector<StoreMaskPlan, 32> StorePlans;
-  SmallVector<RspMaskPlan, 16> RspPlans;
+  SmallVector<BlockInfo, 0> Blocks(MF.getNumBlockIDs());
   LiveRegUnits Units(*TRI);
   for (auto &MBB : MF) {
-    SmallVector<StoreMaskPlan, 16> MBBStorePlans;
-    auto MBBRspBegin = RspPlans.size();
+    auto &Info = Blocks[MBB.getNumber()];
     Units.clear();
     Units.addLiveOuts(MBB);
     for (auto &MI : llvm::reverse(MBB)) {
@@ -2096,7 +2197,7 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
           Plan = planRspMask(MI, Units, MRI, TRI);
           if (Plan) {
             RspScratch = Plan->ScratchReg;
-            RspPlans.push_back(*Plan);
+            Info.RspPlans.push_back(*Plan);
           }
         }
         auto FlagsLive = !Units.available(X86::EFLAGS);
@@ -2123,16 +2224,23 @@ bool X86ShadowStackMaskPass::runOnMachineFunction(MachineFunction &MF) {
       auto Plan = planStoreMask(MI, *KO, Units, MRI, TRI, RspScratch);
       updateMaskStat(Plan, !Units.available(X86::EFLAGS));
       if (Plan) {
-        MBBStorePlans.push_back(*Plan);
+        Info.StorePlans.push_back(*Plan);
       }
     }
 
-    if (EnableRIPME) {
-      eliminateLocalRedundantInPlaceMasks(
-          MBB, MBBStorePlans, ArrayRef(RspPlans).drop_front(MBBRspBegin), TRI);
-    }
+    std::reverse(Info.StorePlans.begin(), Info.StorePlans.end());
+    std::reverse(Info.RspPlans.begin(), Info.RspPlans.end());
+  }
 
-    StorePlans.append(MBBStorePlans.begin(), MBBStorePlans.end());
+  if (EnableRIPME) {
+    applyCrossBlockRIPME(Blocks, MF, TRI);
+  }
+
+  SmallVector<StoreMaskPlan, 32> StorePlans;
+  SmallVector<RspMaskPlan, 16> RspPlans;
+  for (const auto &Info : Blocks) {
+    StorePlans.append(Info.StorePlans.begin(), Info.StorePlans.end());
+    RspPlans.append(Info.RspPlans.begin(), Info.RspPlans.end());
   }
 
   // Fase di modifica del codice: le maschere vengono materializzate in MIR nei
